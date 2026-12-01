@@ -1,0 +1,315 @@
+# Kwrt 云编译（kiddin9/Kwrt 复刻 + 本地踩坑修复）
+#
+# 用法：仓库 Actions → Build Kwrt → Run workflow
+#   ① target: 选机型
+#        - mt7621-AC2100   小米/红米 AC2100（ramips_mt7621 全机型）
+#        - bcm53xx-K3      斐讯 K3（bcm53xx，含 RT-AC88U/DIR-885L）
+#        - x86-64          x86 软路由（img.gz/vdi/vmdk）
+#   ② only_device: 可选，只出指定一台（填设备 ID，如 xiaomi_mi-router-ac2100 /
+#      phicomm_k3），留空 = 全机型。省一半编译时间。
+#   ③ enable_openclash: 默认勾上（luci-app-openclash + kmod-tun）
+# 产物：Artifact 里下载，含 bin/trx/img.gz + sha256sums
+#
+# 内置修复（来自 .119 实机编译踩坑）：
+#   1. kconfig NEW 符号杀手：diy.sh 引入 ImmortalWrt video.mk + lede hack
+#      补丁，其内核符号（IR_*、MITIGATION_VMSCAPE、MITIGATION_TSA、
+#      CRYPTO_XTS_AES_SYNC 等）不在 OpenWrt 配置树中，无人值守
+#      syncconfig 弹提示即失败。
+#      → configs/ 目录存放 .119 实机编译通过的金标准内核配置
+#        (generic/x86/mt7621/bcm53xx)，云端直接覆盖 + 上游符号补齐兜底
+#        + 双跑 kernel_oldconfig。
+#   2. libnftnl fullcone 补丁改 Makefile.am 触发 automake 重生成 →
+#      依赖必须含 automake(1.17)/autoconf/libtool。
+#   3. codeload 不支持断点续传 → git clone 拉源码。
+#   4. kconfig EOF 杀手（2026-11-30 run#4-6 复盘）：Kwrt 骨架强制
+#      KERNEL_DEBUG_INFO_BTF=y 激活内核 DEBUG_INFO 菜单，菜单内未种过的
+#      符号（FRAME_WARN 等）变 NEW；oldconfig 遇 EOF 尚可用默认值续命，
+#      但编译期 syncconfig 遇 EOF 直接 Error 1 判死（x86 实证）。
+#      → 所有 kconfig 调用喂 `yes ''`（逐题答默认值并持久化），杜绝 EOF。
+#   5. vmlinux-btf 包（kiddin9 feed）对 MIPS 目标编译 shadow_btf_core.c
+#      时缺 -I arch/mips/include/asm/mach-generic，<spaces.h> 解析不到
+#      直接 Error 1（x86 无此依赖）。→ 编译前给包 Makefile 补 include。
+#   6. kconfig abort 补丁杀手（run#8 复盘）：OpenWrt hack-6.12
+#      205-kconfig-abort-configuration-on-unset-symbol.patch 在 conf 里
+#      "stdin 非 tty 且 FAIL_ON_UNCONFIGURED=1"（.modules 目标上游强制导出）
+#      时对任何提问 exit(1)，根本不读 stdin——yes '' 完全无效。
+#      → 构建前删除该补丁，恢复"读 stdin 答默认值"标准行为。
+#   7. libnftnl fullcone 补丁改 Makefile.am 触发 automake 重生成，但
+#      Ubuntu runner 只有 automake 1.16，报 automake-1.17: command not
+#      found（run#9/#10 实证）。→ 从 GNU 源码装 automake 1.17。
+#   8. ramips_mt7621 默认全平台 245 台设备，16MB 闪存机型镜像超限
+#      → 未指定 only_device 时强制只编小米 AC2100。
+#   9. 配置收敛杀手（run#14/#15 实证）：改 .config 用 sed 删行会让
+#      kernel_oldconfig 视作符号缺失反复 Restart config，配 `yes ''`
+#      无限喂输入即死循环卡死 1h+。→ 一律用 "=n / 显式 not set"
+#      写法；Settle 步骤再加 timeout 300s 兜底，绝不无限挂起。
+
+name: Build Kwrt
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: '机型'
+        required: true
+        default: 'mt7621-AC2100'
+        type: choice
+        options:
+          - mt7621-AC2100
+          - bcm53xx-K3
+          - x86-64
+      only_device:
+        description: '可选：只出指定设备（设备 ID，留空=全机型）。如 xiaomi_mi-router-ac2100 / phicomm_k3 / redmi-router-ac2100'
+        required: false
+        default: ''
+      enable_openclash:
+        description: '固件内置 OpenClash + kmod-tun'
+        required: false
+        default: true
+        type: boolean
+
+env:
+  TZ: Asia/Shanghai
+  KWRT_REF: 25.12          # kiddin9/Kwrt 分支
+  OWRT_BRANCH: openwrt-25.12
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Resolve target directory
+        id: tgt
+        run: |
+          case "${{ inputs.target }}" in
+            mt7621-AC2100) echo "dir=ramips_mt7621" >> $GITHUB_OUTPUT ;;
+            bcm53xx-K3)    echo "dir=bcm53xx"     >> $GITHUB_OUTPUT ;;
+            x86-64)        echo "dir=x86_64"      >> $GITHUB_OUTPUT ;;
+            *) echo "dir=${{ inputs.target }}" >> $GITHUB_OUTPUT ;;
+          esac
+
+      - name: Checkout build skeleton
+        uses: actions/checkout@v4
+        with:
+          repository: kiddin9/Kwrt
+          ref: ${{ env.KWRT_REF }}
+
+      - name: Free disk space
+        uses: coder-xiaomo/free-disk-space@main
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
+      - name: Install dependencies
+        run: |
+          sudo -E apt-get -qq update
+          sudo -E apt-get -qq install build-essential clang flex bison g++ gawk \
+            gcc-multilib g++-multilib gettext git libncurses-dev libssl-dev \
+            python3-setuptools rsync swig unzip zlib1g-dev file wget dwarves \
+            llvm python3-pyelftools libpython3-dev aria2 jq ccache rename \
+            libelf-dev device-tree-compiler libgmp3-dev libmpc-dev libfuse-dev \
+            automake autoconf libtool
+          sudo -E apt-get -qq autoremove --purge
+          sudo -E apt-get -qq clean
+
+      - name: Install automake 1.17 (libnftnl fullcone regen needs it)
+        run: |
+          if ! command -v automake-1.17 >/dev/null; then
+            curl -fsSL -o /tmp/automake-1.17.tar.gz https://ftp.gnu.org/gnu/automake/automake-1.17.tar.gz
+            tar -xzf /tmp/automake-1.17.tar.gz -C /tmp
+            cd /tmp/automake-1.17
+            ./configure --prefix=/usr/local >/dev/null
+            make -j$(nproc) >/dev/null
+            sudo make install >/dev/null
+          fi
+          automake-1.17 --version | head -1
+
+      - name: Clone OpenWrt source
+        run: git clone https://github.com/openwrt/openwrt.git -b ${{ env.OWRT_BRANCH }} owrt-src
+
+      - name: Apply devices overlay (common + target)
+        run: |
+          TGT="${{ steps.tgt.outputs.dir }}"
+          cd owrt-src
+          cp -rf ../devices/common/. .
+          cp -rf ../devices/$TGT/. .
+          rm -rf devices && cp -rf ../devices .
+          mkdir -p devices/$TGT/patches devices/common/patches
+          cp -rn devices/common/patches devices/$TGT/ || true
+
+      - name: Run diy scripts
+        working-directory: owrt-src
+        run: |
+          TGT="${{ steps.tgt.outputs.dir }}"
+          export REPO_TOKEN=""
+          # git_clone_path helper（官方 workflow 同款）
+          function git_clone_path() {
+            trap 'rm -rf "$tmpdir"' EXIT
+            branch="$1" rurl="$2" mv="$3"
+            [[ "$mv" != "mv" ]] && shift 2 || shift 3
+            rootdir="$PWD"
+            tmpdir="$(mktemp -d)" || exit 1
+            if [ ${#branch} -lt 10 ]; then
+              git clone -b "$branch" --depth 1 --filter=blob:none --sparse "$rurl" "$tmpdir"
+              cd "$tmpdir"
+            else
+              git clone --filter=blob:none --sparse "$rurl" "$tmpdir"
+              cd "$tmpdir"
+              git checkout "$branch"
+            fi
+            git sparse-checkout init --cone
+            git sparse-checkout set $@
+            [[ "$mv" != "mv" ]] && cp -rn ./* "$rootdir"/ || mv -n "$@"/* "$rootdir"/"$@" 2>/dev/null
+            cd "$rootdir"
+          }
+          export -f git_clone_path
+          chmod +x devices/common/diy.sh devices/$TGT/diy.sh
+          /bin/bash devices/common/diy.sh
+          [ -f devices/$TGT/diy.sh ] && /bin/bash devices/$TGT/diy.sh
+          cp -Rf ./diy/* ./ || true
+
+      - name: Apply target patches
+        working-directory: owrt-src
+        run: |
+          TGT="${{ steps.tgt.outputs.dir }}"
+          find "devices/$TGT/patches" -maxdepth 1 -type f -name '*.revert.patch' -print0 2>/dev/null | \
+            xargs -0 -r -n1 sh -c "patch -d './' -R --no-backup-if-mismatch -p1 -F 1 -i '$0'" || true
+          find "devices/$TGT/patches" -maxdepth 1 -type f -name '*.patch' ! -name '*.revert.patch' -print0 2>/dev/null | \
+            xargs -0 -r -n1 sh -c "patch -d './' --no-backup-if-mismatch -p1 -F 1 -i '$0'" || true
+
+      - name: Configure
+        working-directory: owrt-src
+        run: |
+          TGT="${{ steps.tgt.outputs.dir }}"
+          cp -f devices/common/.config .config
+          [ -f devices/$TGT/.config ] && { echo >> .config; cat devices/$TGT/.config >> .config; }
+          if [ "${{ inputs.enable_openclash }}" = "true" ]; then
+            echo "CONFIG_PACKAGE_luci-app-openclash=y" >> .config
+            echo "CONFIG_PACKAGE_kmod-tun=y" >> .config
+          fi
+          # 只出指定设备：关掉 ALL_PROFILES，指定 DEVICE=y
+          if [ -n "${{ inputs.only_device }}" ]; then
+            DEV="${{ inputs.only_device }}"
+            grep -q "DEVICE_.*${DEV}" .config || { echo "未知设备 ID: $DEV（到 owrt-src 里 grep CONFIG_TARGET_DEVICE 确认）"; exit 1; }
+            sed -i 's/^CONFIG_TARGET_ALL_PROFILES=y$/# CONFIG_TARGET_ALL_PROFILES is not set/' .config
+            # 全部 DEVICE 置 n，再打开指定设备
+            sed -i 's/^\(CONFIG_TARGET_DEVICE_[a-z0-9_]*_DEVICE_[a-z0-9_.-]*\)=y$/\1=n/' .config
+            DEVTGT=$(grep -oE "CONFIG_TARGET_DEVICE_[a-z0-9_]*_DEVICE_${DEV}" .config | head -1 | sed "s/CONFIG_TARGET_DEVICE_//; s/_DEVICE_.*//")
+            echo "CONFIG_TARGET_DEVICE_${DEVTGT}_DEVICE_${DEV}=y" >> .config
+            echo "只编译设备: ${DEV} (target: ${DEVTGT})"
+          fi
+          # ramips_mt7621 默认 ALL_PROFILES=y 会生成平台下 245 台设备的镜像，
+          # 其中 16MB 闪存机型（DIR-1935-A1 等）装不下 OpenClash 全家桶，
+          # 打包报 kernel image is too big 导致整锅失败（.119 实机同款坑，run#12 复盘）。
+          # 未指定 only_device 时强制只编小米 AC2100，与 .119 实机配置一致。
+          # 关键：用 "置 n / 显式 not set" 而不是删行——删行会让 kernel_oldconfig
+          # 反复重启询问，配合 yes '' 无限喂输入就是死循环（run#14/#15 卡死 1h+ 实证）。
+          if [ "$TGT" = "ramips_mt7621" ] && [ -z "${{ inputs.only_device }}" ]; then
+            sed -i 's/^CONFIG_TARGET_ALL_PROFILES=y$/# CONFIG_TARGET_ALL_PROFILES is not set/' .config
+            sed -i 's/^\(CONFIG_TARGET_DEVICE_ramips_mt7621_DEVICE_[a-z0-9_.-]*\)=y$/\1=n/' .config
+            echo 'CONFIG_TARGET_DEVICE_ramips_mt7621_DEVICE_xiaomi_mi-router-ac2100=y' >> .config
+            echo 'mt7621: 默认仅编译 xiaomi_mi-router-ac2100（避免 16MB 机型镜像超限）'
+          fi
+          make defconfig
+
+      - name: Checkout verified kernel configs (golden, from .119)
+        uses: actions/checkout@v4
+        with:
+          path: myrepo
+
+      - name: Apply golden kernel configs + seed upstream symbols
+        working-directory: owrt-src
+        run: |
+          TGT="${{ steps.tgt.outputs.dir }}"
+          # ① 金标准覆盖（.119 实机编译通过版，含 MITIGATION_VMSCAPE/TSA 等）
+          cp -f ../myrepo/configs/generic/config-6.12 target/linux/generic/config-6.12
+          case "$TGT" in
+            x86_64)        cp -f ../myrepo/configs/x86/config-6.12          target/linux/x86/config-6.12 ;;
+            ramips_mt7621) cp -f ../myrepo/configs/ramips_mt7621/config-6.12 target/linux/ramips/mt7621/config-6.12 ;;
+            bcm53xx)       cp -f ../myrepo/configs/bcm53xx/config-6.12      target/linux/bcm53xx/config-6.12 ;;
+          esac
+          # ② 上游符号补齐兜底（金标准之后内核升级出新符号时仍能接住）
+          curl -s -o /tmp/imm_cfg https://raw.githubusercontent.com/immortalwrt/immortalwrt/openwrt-25.12/target/linux/generic/config-6.12
+          curl -s -o /tmp/lede_cfg https://raw.githubusercontent.com/coolsnowwolf/lede/master/target/linux/generic/config-6.12
+          [ -s /tmp/imm_cfg ] && grep -q CONFIG /tmp/imm_cfg && comm -13 <(sort target/linux/generic/config-6.12) <(sort -u /tmp/imm_cfg /tmp/lede_cfg) >> target/linux/generic/config-6.12 || true
+          sort -u target/linux/generic/config-6.12 -o target/linux/generic/config-6.12
+          # ③ x86 专属：lede 999-Add-xtsproxy 补丁的符号
+          grep -q "XTS_AES_SYNC" target/linux/x86/config-6.12 2>/dev/null || \
+            echo "# CONFIG_CRYPTO_XTS_AES_SYNC is not set" >> target/linux/x86/config-6.12 2>/dev/null || true
+          # ④ 删除 kconfig abort 补丁：其 conf 修改在"stdin 非 tty +
+          #    FAIL_ON_UNCONFIGURED=1"时对任何提问 exit(1)（不读 stdin），
+          #    云端必死。删掉后 conf 读 stdin，由 yes '' 答默认值。
+          rm -f target/linux/generic/hack-*/205-kconfig-abort-configuration-on-unset-symbol.patch
+
+      - name: Patch vmlinux-btf for MIPS (missing mach-generic include)
+        working-directory: owrt-src
+        run: |
+          P=feeds/kiddin9/vmlinux-btf/Makefile
+          if [ -f "$P" ] && ! grep -q "mach-generic" "$P"; then
+            python3 - "$P" <<'EOF'
+          import sys
+          p = sys.argv[1]
+          s = open(p).read()
+          old = "-I$(LINUX_DIR)/arch/$(LINUX_KARCH)/include \\"
+          new = old + "\n\t-I$(LINUX_DIR)/arch/$(LINUX_KARCH)/include/asm/mach-generic \\"
+          assert old in s, "anchor line not found in " + p
+          s = s.replace(old, new, 1)
+          open(p, "w").write(s)
+          print("patched:", p)
+          EOF
+          else
+            echo "skip: $P 不存在或已含 mach-generic"
+          fi
+
+      - name: Settle kernel config (kernel_oldconfig x2)
+        working-directory: owrt-src
+        timeout-minutes: 20
+        run: |
+          # yes '': kconfig 每个提问答默认值并写回，非交互环境不再被 EOF 判死
+          # timeout: kconfig 若因配置未收敛反复重启，5 分钟后强制结束而非挂死整个 job
+          for i in 1 2; do
+            timeout 300 sh -c "yes '' | make kernel_oldconfig" || \
+              echo "::warning::kernel_oldconfig pass $i did not finish cleanly (continuing)"
+          done
+
+      - name: Download sources
+        working-directory: owrt-src
+        run: |
+          make download -j8 V=s || make download -j1 V=s
+
+      - name: Build
+        working-directory: owrt-src
+        run: |
+          # yes '': 编译期 syncconfig 弹 NEW/依赖变化提问时答默认值，EOF 不再致命
+          yes '' | make -j$(nproc) V=s
+
+      - name: Collect firmware
+        if: always()
+        run: |
+          cd owrt-src/bin/targets
+          for d in */*/; do
+            T=$(echo $d | cut -d/ -f1); S=$(echo $d | cut -d/ -f2)
+            mkdir -p /tmp/firmware/$T-$S
+            find "$d" -maxdepth 1 -type f \( -name "*.bin" -o -name "*.trx" -o -name "*.img.gz" -o -name "*.vdi" -o -name "*.vmdk" -o -name "*.manifest" -o -name "sha256sums" \) \
+              -exec cp {} /tmp/firmware/$T-$S/ \;
+          done
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kwrt-${{ inputs.target }}${{ inputs.only_device != '' && format('-{0}', inputs.only_device) || '' }}-${{ github.run_number }}
+          path: /tmp/firmware/
+          retention-days: 7
+
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kwrt-logs-${{ inputs.target }}-${{ github.run_number }}
+          path: owrt-src/logs/
+          retention-days: 7

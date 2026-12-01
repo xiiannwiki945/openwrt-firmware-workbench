@@ -1,0 +1,84 @@
+name: Publish Kwrt Firmware Release
+
+# 本机公网上传 GitHub Release 大文件会被卡死，改由云端 runner 发布：
+# 从已成功的 Build Kwrt 运行里下载固件 artifact，合并后上传到 Release。
+# 用法：Actions → Publish Kwrt Firmware Release → Run workflow
+#   tag  ：发布到哪个 Release（默认 v25.12.6-20261130，已存在则追加固件）
+#   runs ：可选，逗号分隔的 run id；留空 = 自动取最近 3 个成功的云编译运行
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag'
+        default: 'v25.12.6-20261130'
+        type: string
+      runs:
+        description: 'Run IDs (comma separated); empty = 3 latest successful Build Kwrt runs'
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve run IDs
+        id: ids
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ -n "${{ inputs.runs }}" ]; then
+            echo "list=${{ inputs.runs }}" >> "$GITHUB_OUTPUT"
+          else
+            ids=$(gh api "repos/${{ github.repository }}/actions/workflows/build-kwrt.yml/runs?per_page=30" \
+                    --jq '.workflow_runs[] | select(.status=="completed" and .conclusion=="success") | .id' \
+                  | head -3 | paste -sd, -)
+            echo "list=$ids" >> "$GITHUB_OUTPUT"
+          fi
+          echo "runs to publish: $(cat "$GITHUB_OUTPUT" | grep list=)"
+
+      - name: Download firmware artifacts
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p /tmp/fw
+          IFS=',' read -ra A <<< "${{ steps.ids.outputs.list }}"
+          for id in "${A[@]}"; do
+            [ -z "$id" ] && continue
+            echo "== run $id =="
+            gh run download "$id" -D /tmp/fw --pattern 'kwrt-*' \
+              --repo "${{ github.repository }}" || true
+          done
+          echo "--- downloaded ---"
+          find /tmp/fw -type f | sort | head -40
+
+      - name: Flatten firmware + checksums
+        run: |
+          mkdir -p /tmp/publish
+          find /tmp/fw -type f \( -name '*.bin' -o -name '*.trx' -o -name '*.img.gz' \
+              -o -name '*.vdi' -o -name '*.vmdk' \) -exec cp -n {} /tmp/publish/ \;
+          cd /tmp/publish
+          if [ -z "$(ls -A)" ]; then echo "::error::no firmware found"; exit 1; fi
+          sha256sum * > SHA256SUMS.cloud
+          ls -lh
+
+      - name: Create or update Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ inputs.tag }}"
+          REPO="${{ github.repository }}"
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            echo "release exists, uploading assets"
+            gh release upload "$TAG" /tmp/publish/* --clobber --repo "$REPO"
+          else
+            echo "creating release"
+            gh release create "$TAG" /tmp/publish/* --repo "$REPO" \
+              --title "Kwrt 25.12 自编译固件" \
+              --notes "由 GitHub Actions 云编译产物自动发布。刷机说明见仓库 README.md，SHA256SUMS.cloud 为本次校验值。"
+          fi
+          gh release view "$TAG" --repo "$REPO" --json url,assets --jq '.url, (.assets[].name)'
