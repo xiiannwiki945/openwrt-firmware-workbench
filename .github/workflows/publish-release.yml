@@ -1,10 +1,15 @@
 name: Publish Kwrt Firmware Release
 
 # 本机公网上传 GitHub Release 大文件会被卡死，改由云端 runner 发布：
-# 从已成功的 Build Kwrt 运行里下载固件 artifact，合并后上传到 Release。
+# 从已成功的 Build Kwrt 和 Build ImmortalWrt-x86-64 运行里下载固件 artifact，
+# 合并后上传到 Release。
 # 用法：Actions → Publish Kwrt Firmware Release → Run workflow
 #   tag  ：发布到哪个 Release（默认 v25.12.6-20261130，已存在则追加固件）
-#   runs ：可选，逗号分隔的 run id；留空 = 自动取最近 3 个成功的云编译运行
+#   runs ：可选，逗号分隔的 run id；留空 = 自动取最近 3 个成功的 Kwrt 运行
+#          + 最近 1 个 ImmortalWrt x86-64 运行。
+# 注：x86-64 工作流末步 Delete old workflow runs 曾因缺 actions:write 权限
+#     把成功的 job 误标为 failure（已加 continue-on-error），其 artifact 完好，
+#     故这里取 x86-64 run 时只要求 status=completed，不要求 conclusion=success。
 
 on:
   workflow_dispatch:
@@ -14,7 +19,7 @@ on:
         default: 'v25.12.6-20261130'
         type: string
       runs:
-        description: 'Run IDs (comma separated); empty = 3 latest successful Build Kwrt runs'
+        description: 'Run IDs (comma separated); empty = 3 latest successful Kwrt + 1 latest x86-64 run'
         default: ''
         type: string
 
@@ -34,12 +39,18 @@ jobs:
           if [ -n "${{ inputs.runs }}" ]; then
             echo "list=${{ inputs.runs }}" >> "$GITHUB_OUTPUT"
           else
-            ids=$(gh api "repos/${{ github.repository }}/actions/workflows/build-kwrt.yml/runs?per_page=30" \
+            kwrt_ids=$(gh api "repos/${{ github.repository }}/actions/workflows/build-kwrt.yml/runs?per_page=30" \
                     --jq '.workflow_runs[] | select(.status=="completed" and .conclusion=="success") | .id' \
                   | head -3 | paste -sd, -)
+            # x86-64 的 artifact 完好即使 job 被末步误标 failure，故只筛 status=completed
+            x86_ids=$(gh api "repos/${{ github.repository }}/actions/workflows/x86-64.yml/runs?per_page=30" \
+                    --jq '.workflow_runs[] | select(.status=="completed") | .id' \
+                  | head -1 | paste -sd, -)
+            ids=$(printf '%s' "$kwrt_ids,$x86_ids" | tr ',' '\n' | grep -v '^$' | paste -sd, -)
             echo "list=$ids" >> "$GITHUB_OUTPUT"
+            echo "kwrt runs: $kwrt_ids | x86-64 runs: $x86_ids"
           fi
-          echo "runs to publish: $(cat "$GITHUB_OUTPUT" | grep list=)"
+          echo "runs to publish: $(grep '^list=' "$GITHUB_OUTPUT")"
 
       - name: Download firmware artifacts
         env:
@@ -50,7 +61,9 @@ jobs:
           for id in "${A[@]}"; do
             [ -z "$id" ] && continue
             echo "== run $id =="
-            gh run download "$id" -D /tmp/fw --pattern 'kwrt-*' \
+            gh run download "$id" -D /tmp/fw \
+              --pattern 'kwrt-*' \
+              --pattern 'ImmortalWrt_x86-64*' \
               --repo "${{ github.repository }}" || true
           done
           echo "--- downloaded ---"
@@ -60,7 +73,8 @@ jobs:
         run: |
           mkdir -p /tmp/publish
           find /tmp/fw -type f \( -name '*.bin' -o -name '*.trx' -o -name '*.img.gz' \
-              -o -name '*.vdi' -o -name '*.vmdk' \) -exec cp -n {} /tmp/publish/ \;
+              -o -name '*.vdi' -o -name '*.vmdk' -o -name '*.vdi.gz' -o -name '*.vmdk.gz' \
+              -o -name '*.tar.gz' \) -exec cp -n {} /tmp/publish/ \;
           cd /tmp/publish
           if [ -z "$(ls -A)" ]; then echo "::error::no firmware found"; exit 1; fi
           sha256sum * > SHA256SUMS.cloud
