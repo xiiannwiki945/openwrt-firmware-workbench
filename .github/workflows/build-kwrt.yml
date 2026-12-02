@@ -43,14 +43,6 @@
 #      kernel_oldconfig 视作符号缺失反复 Restart config，配 `yes ''`
 #      无限喂输入即死循环卡死 1h+。→ 一律用 "=n / 显式 not set"
 #      写法；Settle 步骤再加 timeout 300s 兜底，绝不无限挂起。
-#   10. 6h 超时强杀（2026-12-02 run 实证）：golden config 在 Configure 的
-#      defconfig 之后才覆盖 config-6.12，.config 未与新内核配置对齐，
-#      kernel_oldconfig 两次 pass 各 timeout 300s 均未收敛；带病进 Build
-#      后 `yes '' | make` 的 syncconfig 反复 Restart 死循环，跑满 GitHub
-#      6h 硬上限被强杀且无产物。→ ① golden 覆盖后重跑 defconfig 对齐；
-#      ② Settle 用 `</dev/null`（oldconfig 遇 EOF 用默认值）替代 `yes ''`，
-#         顶层再跑一次 defconfig 收敛（顶层无 olddefconfig target）；
-#      ③ Build 步骤加 timeout-minutes: 240 兜底。
 
 name: Build Kwrt
 
@@ -253,12 +245,6 @@ jobs:
           #    FAIL_ON_UNCONFIGURED=1"时对任何提问 exit(1)（不读 stdin），
           #    云端必死。删掉后 conf 读 stdin，由 yes '' 答默认值。
           rm -f target/linux/generic/hack-*/205-kconfig-abort-configuration-on-unset-symbol.patch
-          # ⑤ 坑10 核心修复：golden config 是在 Configure 的 defconfig 之后
-          #    才覆盖进来的，此时 .config 还是基于旧 config-6.12 生成的，
-          #    与新的内核配置不一致 → 后续 kernel_oldconfig 反复 Restart 死循环。
-          #    覆盖后必须重跑 defconfig 让 .config 与新 config-6.12 对齐。
-          make defconfig
-          echo "defconfig re-run after golden config override: done"
 
       - name: Patch vmlinux-btf for MIPS (missing mach-generic include)
         working-directory: owrt-src
@@ -280,25 +266,16 @@ jobs:
             echo "skip: $P 不存在或已含 mach-generic"
           fi
 
-      - name: Settle kernel config (non-interactive)
+      - name: Settle kernel config (kernel_oldconfig x2)
         working-directory: owrt-src
         timeout-minutes: 20
         run: |
-          # 坑10 修复：golden 覆盖后上一步已重跑 defconfig（.config 已与
-          # config-6.12 对齐），这里只做非交互收尾。
-          # 不再用 `yes '' | make kernel_oldconfig`：配置未收敛时 yes 无限喂
-          # 空答案会让 kconfig 反复 Restart 死循环（README 坑 9）。
-          # ① kernel_oldconfig 用 </dev/null 提供 EOF：oldconfig 遇 EOF 自动
-          #    用默认值写回并结束（README 坑 4），不会反复提问，也不至于死循环。
-          timeout 300 make kernel_oldconfig < /dev/null || \
-            echo "::warning::kernel_oldconfig did not finish cleanly (continuing)"
-          # ② 顶层 .config 用 defconfig 再收敛一次。
-          #    注意：OpenWrt 顶层 toplevel.mk 只有 config/defconfig/oldconfig/
-          #    kernel_oldconfig，没有 olddefconfig（那是 Linux 内核源码树才有的
-          #    target），故顶层收敛用 defconfig。
-          timeout 300 make defconfig || \
-            echo "::warning::make defconfig did not finish cleanly (continuing)"
-          echo "kernel config settled (non-interactive)"
+          # yes '': kconfig 每个提问答默认值并写回，非交互环境不再被 EOF 判死
+          # timeout: kconfig 若因配置未收敛反复重启，5 分钟后强制结束而非挂死整个 job
+          for i in 1 2; do
+            timeout 300 sh -c "yes '' | make kernel_oldconfig" || \
+              echo "::warning::kernel_oldconfig pass $i did not finish cleanly (continuing)"
+          done
 
       - name: Download sources
         working-directory: owrt-src
@@ -307,13 +284,9 @@ jobs:
 
       - name: Build
         working-directory: owrt-src
-        timeout-minutes: 240
         run: |
-          # 坑10 兜底：配置已由 Settle 步骤非交互收敛，编译期 syncconfig
-          # 不应再有 NEW 符号提问；此处不再用 `yes ''`（无限喂输入会在配置未收敛
-          # 时造成 syncconfig Restart 死循环，跑满 6h 被 GitHub 强杀）。
-          # 4h job 级超时兜底：即使仍有意外卡死，也能留出时间收集日志/产物。
-          make -j$(nproc) V=s
+          # yes '': 编译期 syncconfig 弹 NEW/依赖变化提问时答默认值，EOF 不再致命
+          yes '' | make -j$(nproc) V=s
 
       - name: Collect firmware
         if: always()
