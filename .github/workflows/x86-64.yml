@@ -142,6 +142,11 @@ jobs:
         retention-days: 7
 
     - name: Delete old workflow runs
+      # 清理旧运行记录是收尾动作：默认 GITHUB_TOKEN 无 actions:write 权限时会
+      # 报 "Resource not accessible by integration"，导致整个本已成功的 job
+      # 被误标为 failure。固件编译与 artifact 上传在此之前均已完成，故允许
+      # 该步骤失败而不影响 job 结论。
+      continue-on-error: true
       uses: GitRML/delete-workflow-runs@main
       with:
         retain_days: 1
