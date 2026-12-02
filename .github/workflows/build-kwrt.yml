@@ -1,4 +1,4 @@
-# Kwrt 云编译（kiddin9/Kwrt 复刻 + 本地踩坑修复）
+# Kwrt 云编译（kiddin9/Kwrt 复刻）
 #
 # 用法：仓库 Actions → Build Kwrt → Run workflow
 #   ① target: 选机型
@@ -10,39 +10,24 @@
 #   ③ enable_openclash: 默认勾上（luci-app-openclash + kmod-tun）
 # 产物：Artifact 里下载，含 bin/trx/img.gz + sha256sums
 #
-# 内置修复（来自 .119 实机编译踩坑）：
-#   1. kconfig NEW 符号杀手：diy.sh 引入 ImmortalWrt video.mk + lede hack
-#      补丁，其内核符号（IR_*、MITIGATION_VMSCAPE、MITIGATION_TSA、
-#      CRYPTO_XTS_AES_SYNC 等）不在 OpenWrt 配置树中，无人值守
-#      syncconfig 弹提示即失败。
-#      → configs/ 目录存放 .119 实机编译通过的金标准内核配置
-#        (generic/x86/mt7621/bcm53xx)，云端直接覆盖 + 上游符号补齐兜底
-#        + 双跑 kernel_oldconfig。
-#   2. libnftnl fullcone 补丁改 Makefile.am 触发 automake 重生成 →
-#      依赖必须含 automake(1.17)/autoconf/libtool。
-#   3. codeload 不支持断点续传 → git clone 拉源码。
-#   4. kconfig EOF 杀手（2026-11-30 run#4-6 复盘）：Kwrt 骨架强制
-#      KERNEL_DEBUG_INFO_BTF=y 激活内核 DEBUG_INFO 菜单，菜单内未种过的
-#      符号（FRAME_WARN 等）变 NEW；oldconfig 遇 EOF 尚可用默认值续命，
-#      但编译期 syncconfig 遇 EOF 直接 Error 1 判死（x86 实证）。
-#      → 所有 kconfig 调用喂 `yes ''`（逐题答默认值并持久化），杜绝 EOF。
-#   5. vmlinux-btf 包（kiddin9 feed）对 MIPS 目标编译 shadow_btf_core.c
-#      时缺 -I arch/mips/include/asm/mach-generic，<spaces.h> 解析不到
-#      直接 Error 1（x86 无此依赖）。→ 编译前给包 Makefile 补 include。
-#   6. kconfig abort 补丁杀手（run#8 复盘）：OpenWrt hack-6.12
-#      205-kconfig-abort-configuration-on-unset-symbol.patch 在 conf 里
-#      "stdin 非 tty 且 FAIL_ON_UNCONFIGURED=1"（.modules 目标上游强制导出）
-#      时对任何提问 exit(1)，根本不读 stdin——yes '' 完全无效。
-#      → 构建前删除该补丁，恢复"读 stdin 答默认值"标准行为。
+# 编译流程参照官方 kiddin9/Openwrt-AutoBuild.yml：
+#   - 静默 `make -j` 优先，失败才 `make V=s` 重跑抓日志（不再 yes 全程喂输入）
+#   - 不设步骤级超时兜底，让 mt7621 全机型跑满其正常的 237~256 分钟
+#     （历史上 240min 限时误砍过一次本会成功的编译）
+#
+# 保留的实测踩坑修复（来自 .119 实机编译）：
+#   5. vmlinux-btf 包对 MIPS 目标编译 shadow_btf_core.c 时缺
+#      -I arch/mips/include/asm/mach-generic，<spaces.h> 解析不到直接
+#      Error 1（x86 无此依赖）。→ 编译前给包 Makefile 补 include。
 #   7. libnftnl fullcone 补丁改 Makefile.am 触发 automake 重生成，但
 #      Ubuntu runner 只有 automake 1.16，报 automake-1.17: command not
 #      found（run#9/#10 实证）。→ 从 GNU 源码装 automake 1.17。
 #   8. ramips_mt7621 默认全平台 245 台设备，16MB 闪存机型镜像超限
 #      → 未指定 only_device 时强制只编小米 AC2100。
-#   9. 配置收敛杀手（run#14/#15 实证）：改 .config 用 sed 删行会让
-#      kernel_oldconfig 视作符号缺失反复 Restart config，配 `yes ''`
-#      无限喂输入即死循环卡死 1h+。→ 一律用 "=n / 显式 not set"
-#      写法；Settle 步骤再加 timeout 300s 兜底，绝不无限挂起。
+#
+# 已移除的旧自定义修复（golden config 覆盖 / kernel_oldconfig x2 /
+#   yes pipe / 删 kconfig abort 补丁）——实测它们是 6h 超时与配置不收敛的
+#   问题源；官方原版无这些步骤即可正常出包，故精简回归官方流程。
 
 name: Build Kwrt
 
@@ -182,6 +167,30 @@ jobs:
           find "devices/$TGT/patches" -maxdepth 1 -type f -name '*.patch' ! -name '*.revert.patch' -print0 2>/dev/null | \
             xargs -0 -r -n1 sh -c "patch -d './' --no-backup-if-mismatch -p1 -F 1 -i '$0'" || true
 
+      - name: Patch vmlinux-btf for MIPS (missing mach-generic include)
+        working-directory: owrt-src
+        run: |
+          # 坑5（与 kconfig 无关，是实打实的 MIPS 编译错误）：vmlinux-btf 包
+          # 编译 shadow_btf_core.c 时缺 -I .../asm/mach-generic，<spaces.h>
+          # 解析不到直接 Error 1（x86 无此依赖）。防御性补丁，文件不存在或
+          # 已含该 include 时自动跳过，无害。
+          P=feeds/kiddin9/vmlinux-btf/Makefile
+          if [ -f "$P" ] && ! grep -q "mach-generic" "$P"; then
+            python3 - "$P" <<'EOF'
+          import sys
+          p = sys.argv[1]
+          s = open(p).read()
+          old = "-I$(LINUX_DIR)/arch/$(LINUX_KARCH)/include \\"
+          new = old + "\n\t-I$(LINUX_DIR)/arch/$(LINUX_KARCH)/include/asm/mach-generic \\"
+          assert old in s, "anchor line not found in " + p
+          s = s.replace(old, new, 1)
+          open(p, "w").write(s)
+          print("patched:", p)
+          EOF
+          else
+            echo "skip: $P 不存在或已含 mach-generic"
+          fi
+
       - name: Configure
         working-directory: owrt-src
         run: |
@@ -203,12 +212,9 @@ jobs:
             echo "CONFIG_TARGET_DEVICE_${DEVTGT}_DEVICE_${DEV}=y" >> .config
             echo "只编译设备: ${DEV} (target: ${DEVTGT})"
           fi
-          # ramips_mt7621 默认 ALL_PROFILES=y 会生成平台下 245 台设备的镜像，
-          # 其中 16MB 闪存机型（DIR-1935-A1 等）装不下 OpenClash 全家桶，
-          # 打包报 kernel image is too big 导致整锅失败（.119 实机同款坑，run#12 复盘）。
-          # 未指定 only_device 时强制只编小米 AC2100，与 .119 实机配置一致。
-          # 关键：用 "置 n / 显式 not set" 而不是删行——删行会让 kernel_oldconfig
-          # 反复重启询问，配合 yes '' 无限喂输入就是死循环（run#14/#15 卡死 1h+ 实证）。
+          # 坑8：ramips_mt7621 默认 ALL_PROFILES=y 会生成平台下 245 台设备的镜像，
+          # 其中 16MB 闪存机型装不下 OpenClash 全家桶 → 未指定 only_device 时
+          # 强制只编小米 AC2100（用置 n 而非删行）。
           if [ "$TGT" = "ramips_mt7621" ] && [ -z "${{ inputs.only_device }}" ]; then
             sed -i 's/^CONFIG_TARGET_ALL_PROFILES=y$/# CONFIG_TARGET_ALL_PROFILES is not set/' .config
             sed -i 's/^\(CONFIG_TARGET_DEVICE_ramips_mt7621_DEVICE_[a-z0-9_.-]*\)=y$/\1=n/' .config
@@ -216,77 +222,34 @@ jobs:
             echo 'mt7621: 默认仅编译 xiaomi_mi-router-ac2100（避免 16MB 机型镜像超限）'
           fi
           make defconfig
-
-      - name: Checkout verified kernel configs (golden, from .119)
-        uses: actions/checkout@v4
-        with:
-          path: myrepo
-
-      - name: Apply golden kernel configs + seed upstream symbols
-        working-directory: owrt-src
-        run: |
-          TGT="${{ steps.tgt.outputs.dir }}"
-          # ① 金标准覆盖（.119 实机编译通过版，含 MITIGATION_VMSCAPE/TSA 等）
-          cp -f ../myrepo/configs/generic/config-6.12 target/linux/generic/config-6.12
-          case "$TGT" in
-            x86_64)        cp -f ../myrepo/configs/x86/config-6.12          target/linux/x86/config-6.12 ;;
-            ramips_mt7621) cp -f ../myrepo/configs/ramips_mt7621/config-6.12 target/linux/ramips/mt7621/config-6.12 ;;
-            bcm53xx)       cp -f ../myrepo/configs/bcm53xx/config-6.12      target/linux/bcm53xx/config-6.12 ;;
-          esac
-          # ② 上游符号补齐兜底（金标准之后内核升级出新符号时仍能接住）
-          curl -s -o /tmp/imm_cfg https://raw.githubusercontent.com/immortalwrt/immortalwrt/openwrt-25.12/target/linux/generic/config-6.12
-          curl -s -o /tmp/lede_cfg https://raw.githubusercontent.com/coolsnowwolf/lede/master/target/linux/generic/config-6.12
-          [ -s /tmp/imm_cfg ] && grep -q CONFIG /tmp/imm_cfg && comm -13 <(sort target/linux/generic/config-6.12) <(sort -u /tmp/imm_cfg /tmp/lede_cfg) >> target/linux/generic/config-6.12 || true
-          sort -u target/linux/generic/config-6.12 -o target/linux/generic/config-6.12
-          # ③ x86 专属：lede 999-Add-xtsproxy 补丁的符号
-          grep -q "XTS_AES_SYNC" target/linux/x86/config-6.12 2>/dev/null || \
-            echo "# CONFIG_CRYPTO_XTS_AES_SYNC is not set" >> target/linux/x86/config-6.12 2>/dev/null || true
-          # ④ 删除 kconfig abort 补丁：其 conf 修改在"stdin 非 tty +
-          #    FAIL_ON_UNCONFIGURED=1"时对任何提问 exit(1)（不读 stdin），
-          #    云端必死。删掉后 conf 读 stdin，由 yes '' 答默认值。
-          rm -f target/linux/generic/hack-*/205-kconfig-abort-configuration-on-unset-symbol.patch
-
-      - name: Patch vmlinux-btf for MIPS (missing mach-generic include)
-        working-directory: owrt-src
-        run: |
-          P=feeds/kiddin9/vmlinux-btf/Makefile
-          if [ -f "$P" ] && ! grep -q "mach-generic" "$P"; then
-            python3 - "$P" <<'EOF'
-          import sys
-          p = sys.argv[1]
-          s = open(p).read()
-          old = "-I$(LINUX_DIR)/arch/$(LINUX_KARCH)/include \\"
-          new = old + "\n\t-I$(LINUX_DIR)/arch/$(LINUX_KARCH)/include/asm/mach-generic \\"
-          assert old in s, "anchor line not found in " + p
-          s = s.replace(old, new, 1)
-          open(p, "w").write(s)
-          print("patched:", p)
-          EOF
-          else
-            echo "skip: $P 不存在或已含 mach-generic"
+          # 官方 Defconfig 步骤同款：非 x86 平台把 Wireless Drivers 的 =m 改 =n，
+          # 减小内核体积，避免 MIPS 机型镜像超限。
+          if [[ ! "$TGT" =~ (x86_64) ]]; then
+            sed -n '/# Wireless Drivers/,/# end of Wireless Drivers/p' .config | sed -e 's/=m/=n/' >>.config
+            sed -i "s/\(kmod-qca.*\)=m/\1=n/" .config
+            make defconfig
           fi
-
-      - name: Settle kernel config (kernel_oldconfig x2)
-        working-directory: owrt-src
-        timeout-minutes: 20
-        run: |
-          # yes '': kconfig 每个提问答默认值并写回，非交互环境不再被 EOF 判死
-          # timeout: kconfig 若因配置未收敛反复重启，5 分钟后强制结束而非挂死整个 job
-          for i in 1 2; do
-            timeout 300 sh -c "yes '' | make kernel_oldconfig" || \
-              echo "::warning::kernel_oldconfig pass $i did not finish cleanly (continuing)"
-          done
+          echo "=== final .config line count ==="
+          wc -l .config
 
       - name: Download sources
         working-directory: owrt-src
         run: |
           make download -j8 V=s || make download -j1 V=s
 
-      - name: Build
+      - name: Compile firmware
         working-directory: owrt-src
+        id: compile
         run: |
-          # yes '': 编译期 syncconfig 弹 NEW/依赖变化提问时答默认值，EOF 不再致命
-          yes '' | make -j$(nproc) V=s
+          # 参照官方 AutoBuild.yml：静默 make -j 优先，成功即止；
+          # 失败才用 V=s 重跑并把完整日志落盘，仍失败则 tail 50 行 + 报错退出。
+          # 不再用 `yes '' | make -j V=s`（无限喂输入 + 海量日志 + 疑似死循环源）。
+          echo -e "$(($(nproc)+1)) thread compile"
+          df -hT
+          make -j$(($(nproc)+1)) || { log=$(mktemp); make V=s &>$log; } || { tail -50 "$log"; df -hT; exit 1; }
+          rm -rf staging_dir/toolchain-*/bin/*openwrt-linux-musl-lto-dump
+          rm -rf staging_dir/toolchain-*/initial
+          df -hT
 
       - name: Collect firmware
         if: always()
@@ -304,12 +267,4 @@ jobs:
         with:
           name: kwrt-${{ inputs.target }}${{ inputs.only_device != '' && format('-{0}', inputs.only_device) || '' }}-${{ github.run_number }}
           path: /tmp/firmware/
-          retention-days: 7
-
-      - name: Upload build logs on failure
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: kwrt-logs-${{ inputs.target }}-${{ github.run_number }}
-          path: owrt-src/logs/
           retention-days: 7
