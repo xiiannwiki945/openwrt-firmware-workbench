@@ -228,6 +228,10 @@ jobs:
           fi
           echo "=== final .config line count ==="
           wc -l .config
+          # 国内网络下载卡死根因（run 47053734534 卡 342min）：默认 curl 单线程
+          # 且无总超时，某个包连上后挂起即卡数小时。改用 aria2 多线程分块 +
+          # 每连接超时兜底。dl/ 是持久缓存，已下好的包不会重下。
+          echo 'CONFIG_DOWNLOAD_TOOL_CUSTOM="aria2c"' >> .config
 
       - name: Apply golden kernel configs + seed upstream symbols
         run: |
@@ -261,7 +265,17 @@ jobs:
       - name: Download sources
         run: |
           cd "$SRC"
-          make download -j4 V=s || make download -j1 V=s
+          # aria2 多线程（每包 10 连接分块），单连接 20s 超时自动重试，
+          # 杜绝 curl 挂起式卡死。ARIA2C_OPTIONS 透传由 download.pl 拼接。
+          export ARIA2C_OPTIONS="--timeout=20 --max-tries=5 --retry-wait=2 --connect-timeout=10"
+          export TMPDIR="$BUILD_ROOT/aria2-tmp"
+          mkdir -p "$TMPDIR"
+          # 整体再套一层 90min 超时：即使 aria2 也卡住，也不至于耗掉整机半天
+          timeout 5400 make download -j4 V=s || \
+            { echo "::warning::make download (aria2) timed out, retry with -j1"; timeout 1800 make download -j1 V=s; } || \
+            { echo "::error::download failed after retries"; df -hT "$BUILD_ROOT"; exit 1; }
+          echo "=== dl cache size ==="
+          du -sh "$BUILD_ROOT/dl"
 
       - name: Compile firmware
         id: compile
