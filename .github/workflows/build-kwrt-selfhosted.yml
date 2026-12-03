@@ -1,0 +1,292 @@
+# Kwrt 自托管编译（self-hosted runner: deepin-builder @ 192.168.100.119）
+#
+# 与云端 build-kwrt.yml 的区别：
+#   - runs-on: [self-hosted, openwrt]  →  跑在自己的机器上，无 6h 硬上限
+#   - 编译目录 /media/xxa/DATA/kwrt-build（数据盘，163G 可用）
+#   - dl/ 下载包持久化缓存（每次 clone 后软链过去，省去重复下载）
+#   - 依赖检查式安装（已装则跳过，不必每次 apt）
+#   - 并发 -j2（4 核 / 5.8G 可用内存 + 10G swap，保守防 OOM）
+#   - 产物归档到数据盘本地 firmware/，不上传 artifact（大文件本地取）
+#
+# 编译流程与云端版完全一致（已 3 次成功实证）：
+#   golden config 预种 + kernel_oldconfig x2 + 静默 make -j 优先 +
+#   失败才 yes '' | make V=s 兜底 NEW 符号。改动前务必确认这几步还在。
+#
+# 用法：Actions → Build Kwrt (Self-hosted) → Run workflow
+#   ① target: mt7621-AC2100 / bcm53xx-K3 / x86-64
+#   ② only_device: 留空=全机型（mt7621 默认只编 AC2100）
+#   ③ enable_openclash: 默认勾上
+
+name: Build Kwrt (Self-hosted)
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: '机型'
+        required: true
+        default: 'mt7621-AC2100'
+        type: choice
+        options:
+          - mt7621-AC2100
+          - bcm53xx-K3
+          - x86-64
+      only_device:
+        description: '可选：只出指定设备（设备 ID，留空=全机型）。如 xiaomi_mi-router-ac2100 / phicomm_k3'
+        required: false
+        default: ''
+      enable_openclash:
+        description: '固件内置 OpenClash + kmod-tun'
+        required: false
+        default: true
+        type: boolean
+
+env:
+  TZ: Asia/Shanghai
+  KWRT_REF: '25.12'
+  OWRT_BRANCH: openwrt-25.12
+  BUILD_ROOT: /media/xxa/DATA/kwrt-build
+
+jobs:
+  build:
+    runs-on: [self-hosted, openwrt]
+
+    steps:
+      - name: Resolve target directory
+        id: tgt
+        run: |
+          case "${{ inputs.target }}" in
+            mt7621-AC2100) echo "dir=ramips_mt7621" >> $GITHUB_OUTPUT ;;
+            bcm53xx-K3)    echo "dir=bcm53xx"     >> $GITHUB_OUTPUT ;;
+            x86-64)        echo "dir=x86_64"      >> $GITHUB_OUTPUT ;;
+            *) echo "dir=${{ inputs.target }}" >> $GITHUB_OUTPUT ;;
+          esac
+
+      - name: Checkout this repo (golden configs)
+        uses: actions/checkout@v4
+        with:
+          path: myrepo
+
+      - name: Prepare build root & refresh Kwrt skeleton (devices/)
+        run: |
+          mkdir -p "$BUILD_ROOT"
+          SKEL="$BUILD_ROOT/kwrt-skeleton"
+          if [ -d "$SKEL/.git" ]; then
+            echo "refresh existing skeleton"
+            git -C "$SKEL" fetch origin "$KWRT_REF" --depth 1 || true
+            git -C "$SKEL" reset --hard origin/"$KWRT_REF" || true
+          else
+            git clone --depth 1 -b "$KWRT_REF" https://github.com/kiddin9/Kwrt "$SKEL"
+          fi
+          echo "devices: $(ls -d "$SKEL"/devices/common "$SKEL"/devices/${{ steps.tgt.outputs.dir }} 2>/dev/null | tr '\n' ' ')"
+
+      - name: Prepare owrt-src (fresh tree + persistent dl cache)
+        run: |
+          SRC="$BUILD_ROOT/owrt-src"
+          # 每次全新源码树，保证 diy.sh / devices overlay 幂等（重复叠加会冲突）
+          rm -rf "$SRC"
+          git clone --depth 1 -b "$OWRT_BRANCH" https://github.com/openwrt/openwrt.git "$SRC"
+          # dl/ 下载包持久化：clone 后软链到数据盘固定目录，跨编译复用
+          mkdir -p "$BUILD_ROOT/dl"
+          rm -rf "$SRC/dl"
+          ln -s "$BUILD_ROOT/dl" "$SRC/dl"
+          echo "SRC=$SRC" >> $GITHUB_ENV
+          echo "owrt-src ready at $SRC"
+          df -hT "$BUILD_ROOT"
+
+      - name: Install dependencies (idempotent)
+        run: |
+          MISSING=""
+          for c in flex bison g++ gawk gettext rsync swig ccache dwarves jq; do
+            command -v "$c" >/dev/null 2>&1 || MISSING="$MISSING $c"
+          done
+          if [ -n "$MISSING" ]; then
+            echo "installing missing:$MISSING"
+            sudo -E apt-get -qq update
+            sudo -E apt-get -qq install build-essential clang flex bison g++ gawk \
+              gcc-multilib g++-multilib gettext git libncurses-dev libssl-dev \
+              python3-setuptools rsync swig unzip zlib1g-dev file wget dwarves \
+              llvm python3-pyelftools libpython3-dev aria2 jq ccache rename \
+              libelf-dev device-tree-compiler libgmp3-dev libmpc-dev libfuse-dev \
+              automake autoconf libtool
+          else
+            echo "all key deps present, skip apt"
+          fi
+
+      - name: Install automake 1.17 (libnftnl fullcone regen needs it)
+        run: |
+          if ! command -v automake-1.17 >/dev/null; then
+            curl -fsSL -o /tmp/automake-1.17.tar.gz https://ftp.gnu.org/gnu/automake/automake-1.17.tar.gz
+            tar -xzf /tmp/automake-1.17.tar.gz -C /tmp
+            cd /tmp/automake-1.17
+            ./configure --prefix=/usr/local >/dev/null
+            make -j2 >/dev/null
+            sudo make install >/dev/null
+          fi
+          automake-1.17 --version | head -1
+
+      - name: Apply devices overlay (common + target)
+        run: |
+          TGT="${{ steps.tgt.outputs.dir }}"
+          SKEL="$BUILD_ROOT/kwrt-skeleton"
+          cd "$SRC"
+          cp -rf "$SKEL"/devices/common/. .
+          cp -rf "$SKEL"/devices/$TGT/. .
+          rm -rf devices && cp -rf "$SKEL"/devices .
+          mkdir -p devices/$TGT/patches devices/common/patches
+          cp -rn devices/common/patches devices/$TGT/ || true
+
+      - name: Run diy scripts
+        run: |
+          TGT="${{ steps.tgt.outputs.dir }}"
+          cd "$SRC"
+          export REPO_TOKEN=""
+          function git_clone_path() {
+            trap 'rm -rf "$tmpdir"' EXIT
+            branch="$1" rurl="$2" mv="$3"
+            [[ "$mv" != "mv" ]] && shift 2 || shift 3
+            rootdir="$PWD"
+            tmpdir="$(mktemp -d)" || exit 1
+            if [ ${#branch} -lt 10 ]; then
+              git clone -b "$branch" --depth 1 --filter=blob:none --sparse "$rurl" "$tmpdir"
+              cd "$tmpdir"
+            else
+              git clone --filter=blob:none --sparse "$rurl" "$tmpdir"
+              cd "$tmpdir"
+              git checkout "$branch"
+            fi
+            git sparse-checkout init --cone
+            git sparse-checkout set $@
+            [[ "$mv" != "mv" ]] && cp -rn ./* "$rootdir"/ || mv -n "$@"/* "$rootdir"/"$@" 2>/dev/null
+            cd "$rootdir"
+          }
+          export -f git_clone_path
+          chmod +x devices/common/diy.sh devices/$TGT/diy.sh
+          /bin/bash devices/common/diy.sh
+          [ -f devices/$TGT/diy.sh ] && /bin/bash devices/$TGT/diy.sh
+          cp -Rf ./diy/* ./ || true
+
+      - name: Apply target patches
+        run: |
+          TGT="${{ steps.tgt.outputs.dir }}"
+          cd "$SRC"
+          find "devices/$TGT/patches" -maxdepth 1 -type f -name '*.revert.patch' -print0 2>/dev/null | \
+            xargs -0 -r -n1 sh -c "patch -d './' -R --no-backup-if-mismatch -p1 -F 1 -i '$0'" || true
+          find "devices/$TGT/patches" -maxdepth 1 -type f -name '*.patch' ! -name '*.revert.patch' -print0 2>/dev/null | \
+            xargs -0 -r -n1 sh -c "patch -d './' --no-backup-if-mismatch -p1 -F 1 -i '$0'" || true
+
+      - name: Patch vmlinux-btf for MIPS (missing mach-generic include)
+        run: |
+          cd "$SRC"
+          P=feeds/kiddin9/vmlinux-btf/Makefile
+          if [ -f "$P" ] && ! grep -q "mach-generic" "$P"; then
+            python3 - "$P" <<'EOF'
+          import sys
+          p = sys.argv[1]
+          s = open(p).read()
+          old = "-I$(LINUX_DIR)/arch/$(LINUX_KARCH)/include \\"
+          new = old + "\n\t-I$(LINUX_DIR)/arch/$(LINUX_KARCH)/include/asm/mach-generic \\"
+          assert old in s, "anchor line not found in " + p
+          s = s.replace(old, new, 1)
+          open(p, "w").write(s)
+          print("patched:", p)
+          EOF
+          else
+            echo "skip: $P 不存在或已含 mach-generic"
+          fi
+
+      - name: Configure
+        run: |
+          TGT="${{ steps.tgt.outputs.dir }}"
+          cd "$SRC"
+          cp -f devices/common/.config .config
+          [ -f devices/$TGT/.config ] && { echo >> .config; cat devices/$TGT/.config >> .config; }
+          if [ "${{ inputs.enable_openclash }}" = "true" ]; then
+            echo "CONFIG_PACKAGE_luci-app-openclash=y" >> .config
+            echo "CONFIG_PACKAGE_kmod-tun=y" >> .config
+          fi
+          if [ -n "${{ inputs.only_device }}" ]; then
+            DEV="${{ inputs.only_device }}"
+            grep -q "DEVICE_.*${DEV}" .config || { echo "未知设备 ID: $DEV"; exit 1; }
+            sed -i 's/^CONFIG_TARGET_ALL_PROFILES=y$/# CONFIG_TARGET_ALL_PROFILES is not set/' .config
+            sed -i 's/^\(CONFIG_TARGET_DEVICE_[a-z0-9_]*_DEVICE_[a-z0-9_.-]*\)=y$/\1=n/' .config
+            DEVTGT=$(grep -oE "CONFIG_TARGET_DEVICE_[a-z0-9_]*_DEVICE_${DEV}" .config | head -1 | sed "s/CONFIG_TARGET_DEVICE_//; s/_DEVICE_.*//")
+            echo "CONFIG_TARGET_DEVICE_${DEVTGT}_DEVICE_${DEV}=y" >> .config
+            echo "只编译设备: ${DEV} (target: ${DEVTGT})"
+          fi
+          if [ "$TGT" = "ramips_mt7621" ] && [ -z "${{ inputs.only_device }}" ]; then
+            sed -i 's/^CONFIG_TARGET_ALL_PROFILES=y$/# CONFIG_TARGET_ALL_PROFILES is not set/' .config
+            sed -i 's/^\(CONFIG_TARGET_DEVICE_ramips_mt7621_DEVICE_[a-z0-9_.-]*\)=y$/\1=n/' .config
+            echo 'CONFIG_TARGET_DEVICE_ramips_mt7621_DEVICE_xiaomi_mi-router-ac2100=y' >> .config
+            echo 'mt7621: 默认仅编译 xiaomi_mi-router-ac2100'
+          fi
+          make defconfig
+          if [[ ! "$TGT" =~ (x86_64) ]]; then
+            sed -n '/# Wireless Drivers/,/# end of Wireless Drivers/p' .config | sed -e 's/=m/=n/' >>.config
+            sed -i "s/\(kmod-qca.*\)=m/\1=n/" .config
+            make defconfig
+          fi
+          echo "=== final .config line count ==="
+          wc -l .config
+
+      - name: Apply golden kernel configs + seed upstream symbols
+        run: |
+          TGT="${{ steps.tgt.outputs.dir }}"
+          cd "$SRC"
+          # ① 金标准覆盖（.119 实机编译通过版，含 IR_* / MITIGATION_VMSCAPE/TSA 等）
+          cp -f "$GITHUB_WORKSPACE/myrepo/configs/generic/config-6.12" target/linux/generic/config-6.12
+          case "$TGT" in
+            x86_64)        cp -f "$GITHUB_WORKSPACE/myrepo/configs/x86/config-6.12"          target/linux/x86/config-6.12 ;;
+            ramips_mt7621) cp -f "$GITHUB_WORKSPACE/myrepo/configs/ramips_mt7621/config-6.12" target/linux/ramips/mt7621/config-6.12 ;;
+            bcm53xx)       cp -f "$GITHUB_WORKSPACE/myrepo/configs/bcm53xx/config-6.12"      target/linux/bcm53xx/config-6.12 ;;
+          esac
+          # ② 上游符号补齐兜底
+          curl -s -o /tmp/imm_cfg https://raw.githubusercontent.com/immortalwrt/immortalwrt/openwrt-25.12/target/linux/generic/config-6.12
+          curl -s -o /tmp/lede_cfg https://raw.githubusercontent.com/coolsnowwolf/lede/master/target/linux/generic/config-6.12
+          [ -s /tmp/imm_cfg ] && grep -q CONFIG /tmp/imm_cfg && comm -13 <(sort target/linux/generic/config-6.12) <(sort -u /tmp/imm_cfg /tmp/lede_cfg) >> target/linux/generic/config-6.12 || true
+          sort -u target/linux/generic/config-6.12 -o target/linux/generic/config-6.12
+          grep -q "XTS_AES_SYNC" target/linux/x86/config-6.12 2>/dev/null || \
+            echo "# CONFIG_CRYPTO_XTS_AES_SYNC is not set" >> target/linux/x86/config-6.12 2>/dev/null || true
+          rm -f target/linux/generic/hack-*/205-kconfig-abort-configuration-on-unset-symbol.patch
+
+      - name: Settle kernel config (kernel_oldconfig x2)
+        run: |
+          cd "$SRC"
+          # self-hosted 无 6h 压力，仍保留 300s 兜底防 kconfig 真死循环
+          for i in 1 2; do
+            timeout 300 sh -c "yes '' | make kernel_oldconfig" || \
+              echo "::warning::kernel_oldconfig pass $i did not finish cleanly (continuing)"
+          done
+
+      - name: Download sources
+        run: |
+          cd "$SRC"
+          make download -j4 V=s || make download -j1 V=s
+
+      - name: Compile firmware
+        id: compile
+        run: |
+          cd "$SRC"
+          # 静默 make -j2 优先（4核/5.8G 保守并发）；失败才 yes | make V=s 兜底 NEW 符号
+          echo -e "2 thread compile (self-hosted)"
+          df -hT "$BUILD_ROOT"
+          make -j2 || { log=$(mktemp); yes '' | make V=s &>$log; } || { tail -60 "$log"; df -hT "$BUILD_ROOT"; exit 1; }
+          rm -rf staging_dir/toolchain-*/bin/*openwrt-linux-musl-lto-dump
+          rm -rf staging_dir/toolchain-*/initial
+          df -hT "$BUILD_ROOT"
+
+      - name: Collect firmware (archive to data disk)
+        if: always()
+        run: |
+          DEST="$BUILD_ROOT/firmware/${{ inputs.target }}-run${{ github.run_number }}"
+          mkdir -p "$DEST"
+          cd "$SRC/bin/targets" 2>/dev/null || { echo "no targets dir (build failed early)"; exit 0; }
+          for d in */*/; do
+            T=$(echo $d | cut -d/ -f1); S=$(echo $d | cut -d/ -f2)
+            mkdir -p "$DEST/$T-$S"
+            find "$d" -maxdepth 1 -type f \( -name "*.bin" -o -name "*.trx" -o -name "*.img.gz" -o -name "*.vdi" -o -name "*.vmdk" -o -name "*.manifest" -o -name "sha256sums" \) \
+              -exec cp {} "$DEST/$T-$S/" \;
+          done
+          (cd "$DEST" && find . -type f -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
+          echo "固件归档于: $DEST"
+          du -sh "$DEST"
