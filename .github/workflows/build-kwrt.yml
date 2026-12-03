@@ -10,12 +10,20 @@
 #   ③ enable_openclash: 默认勾上（luci-app-openclash + kmod-tun）
 # 产物：Artifact 里下载，含 bin/trx/img.gz + sha256sums
 #
-# 编译流程参照官方 kiddin9/Openwrt-AutoBuild.yml：
-#   - 静默 `make -j` 优先，失败才 `make V=s` 重跑抓日志（不再 yes 全程喂输入）
-#   - 不设步骤级超时兜底，让 mt7621 全机型跑满其正常的 237~256 分钟
-#     （历史上 240min 限时误砍过一次本会成功的编译）
+# 编译命令参照官方 kiddin9/Openwrt-AutoBuild.yml：静默 make -j 优先，
+# 失败才 V=s 重跑抓日志（日志干净便于定位）；Build 步骤不设超时兜底——
+# 历史 240min 限时误砍过一次本会 256min 成功的编译（mt7621 全机型正常
+# 237~256min，x86 约 309min）。
 #
-# 保留的实测踩坑修复（来自 .119 实机编译）：
+# 但必须保留本地 kconfig 收敛机制（官方原版无，实测删掉必挂）：
+#   diy.sh 拉取的 ImmortalWrt/lede 包带入 IR_* 等内核符号，OpenWrt 25.12
+#   配置树里没有 → 编译期 syncconfig 遇 NEW 符号 + EOF 即 Error 1
+#   （2026-12-02 精简回归官方 run 46860581998，35min 挂在 IR_IMON_DECODER）。
+#   → golden config 预种 + kernel_oldconfig x2 + yes 喂默认值，缺一不可。
+#
+# 实测踩坑修复（来自 .119 实机编译）：
+#   1. kconfig NEW 符号杀手：configs/ 金标准内核配置覆盖 + 上游符号补齐，
+#      预置 IR_* / MITIGATION_VMSCAPE / CRYPTO_XTS_AES_SYNC 等符号的答案。
 #   5. vmlinux-btf 包对 MIPS 目标编译 shadow_btf_core.c 时缺
 #      -I arch/mips/include/asm/mach-generic，<spaces.h> 解析不到直接
 #      Error 1（x86 无此依赖）。→ 编译前给包 Makefile 补 include。
@@ -24,10 +32,6 @@
 #      found（run#9/#10 实证）。→ 从 GNU 源码装 automake 1.17。
 #   8. ramips_mt7621 默认全平台 245 台设备，16MB 闪存机型镜像超限
 #      → 未指定 only_device 时强制只编小米 AC2100。
-#
-# 已移除的旧自定义修复（golden config 覆盖 / kernel_oldconfig x2 /
-#   yes pipe / 删 kconfig abort 补丁）——实测它们是 6h 超时与配置不收敛的
-#   问题源；官方原版无这些步骤即可正常出包，故精简回归官方流程。
 
 name: Build Kwrt
 
@@ -232,6 +236,46 @@ jobs:
           echo "=== final .config line count ==="
           wc -l .config
 
+      - name: Checkout verified kernel configs (golden, from .119)
+        uses: actions/checkout@v4
+        with:
+          path: myrepo
+
+      - name: Apply golden kernel configs + seed upstream symbols
+        working-directory: owrt-src
+        run: |
+          TGT="${{ steps.tgt.outputs.dir }}"
+          # ① 金标准覆盖（.119 实机编译通过版，含 IR_* / MITIGATION_VMSCAPE/TSA 等）
+          cp -f ../myrepo/configs/generic/config-6.12 target/linux/generic/config-6.12
+          case "$TGT" in
+            x86_64)        cp -f ../myrepo/configs/x86/config-6.12          target/linux/x86/config-6.12 ;;
+            ramips_mt7621) cp -f ../myrepo/configs/ramips_mt7621/config-6.12 target/linux/ramips/mt7621/config-6.12 ;;
+            bcm53xx)       cp -f ../myrepo/configs/bcm53xx/config-6.12      target/linux/bcm53xx/config-6.12 ;;
+          esac
+          # ② 上游符号补齐兜底（金标准之后内核升级出新符号时仍能接住）
+          curl -s -o /tmp/imm_cfg https://raw.githubusercontent.com/immortalwrt/immortalwrt/openwrt-25.12/target/linux/generic/config-6.12
+          curl -s -o /tmp/lede_cfg https://raw.githubusercontent.com/coolsnowwolf/lede/master/target/linux/generic/config-6.12
+          [ -s /tmp/imm_cfg ] && grep -q CONFIG /tmp/imm_cfg && comm -13 <(sort target/linux/generic/config-6.12) <(sort -u /tmp/imm_cfg /tmp/lede_cfg) >> target/linux/generic/config-6.12 || true
+          sort -u target/linux/generic/config-6.12 -o target/linux/generic/config-6.12
+          # ③ x86 专属：lede 999-Add-xtsproxy 补丁的符号
+          grep -q "XTS_AES_SYNC" target/linux/x86/config-6.12 2>/dev/null || \
+            echo "# CONFIG_CRYPTO_XTS_AES_SYNC is not set" >> target/linux/x86/config-6.12 2>/dev/null || true
+          # ④ 删除 kconfig abort 补丁：其 conf 修改在"stdin 非 tty +
+          #    FAIL_ON_UNCONFIGURED=1"时对任何提问 exit(1)（不读 stdin），
+          #    云端必死。删掉后 conf 读 stdin，由 yes '' 答默认值。
+          rm -f target/linux/generic/hack-*/205-kconfig-abort-configuration-on-unset-symbol.patch
+
+      - name: Settle kernel config (kernel_oldconfig x2)
+        working-directory: owrt-src
+        timeout-minutes: 20
+        run: |
+          # yes '': kconfig 每个提问答默认值并写回，非交互环境不再被 EOF 判死
+          # timeout: kconfig 若因配置未收敛反复重启，5 分钟后强制结束而非挂死整个 job
+          for i in 1 2; do
+            timeout 300 sh -c "yes '' | make kernel_oldconfig" || \
+              echo "::warning::kernel_oldconfig pass $i did not finish cleanly (continuing)"
+          done
+
       - name: Download sources
         working-directory: owrt-src
         run: |
@@ -241,12 +285,13 @@ jobs:
         working-directory: owrt-src
         id: compile
         run: |
-          # 参照官方 AutoBuild.yml：静默 make -j 优先，成功即止；
-          # 失败才用 V=s 重跑并把完整日志落盘，仍失败则 tail 50 行 + 报错退出。
-          # 不再用 `yes '' | make -j V=s`（无限喂输入 + 海量日志 + 疑似死循环源）。
+          # 静默 make -j 优先，成功即止（日志干净）；
+          # 失败才 V=s 重跑抓日志——此时用 `yes ''` 喂默认值兜底编译期
+          # syncconfig 可能残留的 NEW 符号提问（IR_* 等），避免 EOF 判死。
+          # 仍失败则 tail 50 行 + df 后退出。
           echo -e "$(($(nproc)+1)) thread compile"
           df -hT
-          make -j$(($(nproc)+1)) || { log=$(mktemp); make V=s &>$log; } || { tail -50 "$log"; df -hT; exit 1; }
+          make -j$(($(nproc)+1)) || { log=$(mktemp); yes '' | make V=s &>$log; } || { tail -50 "$log"; df -hT; exit 1; }
           rm -rf staging_dir/toolchain-*/bin/*openwrt-linux-musl-lto-dump
           rm -rf staging_dir/toolchain-*/initial
           df -hT
