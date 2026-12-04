@@ -1,12 +1,12 @@
 name: Publish Kwrt Firmware Release
 
 # 本机公网上传 GitHub Release 大文件会被卡死，改由云端 runner 发布：
-# 从已成功的 Build Kwrt 和 Build ImmortalWrt-x86-64 运行里下载固件 artifact，
+# 从已成功的 Build Kwrt / Build ImmortalWrt-x86-64 / Build K2P 运行里下载固件 artifact，
 # 合并后上传到 Release。
 # 用法：Actions → Publish Kwrt Firmware Release → Run workflow
 #   tag  ：发布到哪个 Release（默认 v25.12.6-20261130，已存在则追加固件）
 #   runs ：可选，逗号分隔的 run id；留空 = 自动取最近 3 个成功的 Kwrt 运行
-#          + 最近 1 个 ImmortalWrt x86-64 运行。
+#          + 最近 1 个 ImmortalWrt x86-64 运行 + 最近 1 个成功 K2P 运行。
 # 注：x86-64 工作流末步 Delete old workflow runs 曾因缺 actions:write 权限
 #     把成功的 job 误标为 failure（已加 continue-on-error），其 artifact 完好，
 #     故这里取 x86-64 run 时只要求 status=completed，不要求 conclusion=success。
@@ -46,9 +46,13 @@ jobs:
             x86_ids=$(gh api "repos/${{ github.repository }}/actions/workflows/x86-64.yml/runs?per_page=30" \
                     --jq '.workflow_runs[] | select(.status=="completed") | .id' \
                   | head -1 | paste -sd, -)
-            ids=$(printf '%s' "$kwrt_ids,$x86_ids" | tr ',' '\n' | grep -v '^$' | paste -sd, -)
+            # K2P（ImmortalWrt 24.10，独立于 Kwrt 25.12）
+            k2p_ids=$(gh api "repos/${{ github.repository }}/actions/workflows/build-k2p.yml/runs?per_page=30" \
+                    --jq '.workflow_runs[] | select(.status=="completed" and .conclusion=="success") | .id' \
+                  | head -1 | paste -sd, -)
+            ids=$(printf '%s' "$kwrt_ids,$x86_ids,$k2p_ids" | tr ',' '\n' | grep -v '^$' | paste -sd, -)
             echo "list=$ids" >> "$GITHUB_OUTPUT"
-            echo "kwrt runs: $kwrt_ids | x86-64 runs: $x86_ids"
+            echo "kwrt runs: $kwrt_ids | x86-64 runs: $x86_ids | k2p runs: $k2p_ids"
           fi
           echo "runs to publish: $(grep '^list=' "$GITHUB_OUTPUT")"
 
@@ -64,6 +68,7 @@ jobs:
             gh run download "$id" -D /tmp/fw \
               --pattern 'kwrt-*' \
               --pattern 'ImmortalWrt_x86-64*' \
+              --pattern 'ImmortalWrt_K2P*' \
               --repo "${{ github.repository }}" || true
           done
           echo "--- downloaded ---"

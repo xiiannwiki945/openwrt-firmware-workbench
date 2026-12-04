@@ -1,0 +1,44 @@
+# K2P 专属：每 18 小时检查 ImmortalWrt openwrt-24.10 上游，
+# 有新提交则 repository_dispatch 触发 build-k2p.yml（用内置 GITHUB_TOKEN，无需 PAT）。
+# 与现有 update-checker.yml（查 lede master）互不影响。
+name: ImmortalWrt K2P Update Checker
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 */18 * * *'
+
+permissions:
+  actions: write
+  contents: read
+
+env:
+  REPO_URL: https://github.com/immortalwrt/immortalwrt
+  REPO_BRANCH: openwrt-24.10
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+    - name: Get commit hash
+      id: getHash
+      run: |
+        git clone --depth 1 "$REPO_URL" -b "$REPO_BRANCH" source
+        echo "commitHash=$(git -C source rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+    - name: Compare commit hash
+      id: cacheHash
+      uses: actions/cache@v4
+      with:
+        path: .commitHash
+        key: immortalwrt-24.10-${{ steps.getHash.outputs.commitHash }}
+
+    - name: Save new commit hash
+      if: steps.cacheHash.outputs.cache-hit != 'true'
+      run: echo "${{ steps.getHash.outputs.commitHash }}" > .commitHash
+
+    - name: Trigger K2P build
+      if: steps.cacheHash.outputs.cache-hit != 'true'
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: gh api --method POST "repos/${{ github.repository }}/dispatches" -f event_type=source-code-update

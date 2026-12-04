@@ -1,11 +1,12 @@
 # OpenWrt 固件编译工作台（ImmortalWrt + Kwrt 合并版）
 
-本仓库合并了两个固件编译项目，共用一套 GitHub Actions 云编译环境：
+本仓库合并了三个固件编译项目，共用一套 GitHub Actions 云编译环境：
 
 1. **ImmortalWrt x86-64 云编译**（源自 Actions-OpenWrt 模板，Modernized 2026-11，ImmortalWrt 24.10）
 2. **Kwrt 多机型云编译**（kiddin9/Kwrt 25.12 复刻 + 本地踩坑修复，支持 mt7621 / bcm53xx / x86-64）
+3. **ImmortalWrt K2P 云编译**（P3TERX 模板，ImmortalWrt 24.10，斐讯 K2P 16MB/128MB 精简固件）
 
-两个工作流互相独立、互不干扰，可在 Actions 页面分别手动触发（workflow_dispatch）。
+三条工作流互相独立、互不干扰，可在 Actions 页面分别手动触发（workflow_dispatch）。固件统一由 `publish-release.yml` 收进 Release。
 
 ## 目录结构
 
@@ -14,9 +15,13 @@
   x86-64.yml            → Build ImmortalWrt-x86-64（ImmortalWrt 24.10 x86/64 软路由固件）
   update-checker.yml    → ImmortalWrt 上游更新检查
   build-kwrt.yml        → Build Kwrt（Kwrt 25.12 多机型：mt7621-AC2100 / bcm53xx-K3 / x86-64）
-  publish-release.yml   → Kwrt 编译产物发布 Release
+  build-k2p.yml         → Build ImmortalWrt-K2P（ImmortalWrt 24.10，斐讯 K2P）
+  update-checker-k2p.yml→ ImmortalWrt 24.10 上游更新检查（每 18h，触发 K2P 构建）
+  publish-release.yml   → 所有编译产物统一发布 Release
 config/                 → ImmortalWrt 工作流的 .config 及配套数据
   x86/64.config
+  k2p/k2p.config        → K2P 设备/软件包配置
+  k2p/diy-part2-k2p.sh  → K2P 专用自定义脚本（LAN 192.168.2.1 / 主机名 K2P）
   general-packages.config
   extra-drivers.config
 configs/                → Kwrt 工作流的金标准内核配置（.119 实机编译通过）
@@ -51,6 +56,18 @@ Actions → `Build Kwrt` → Run workflow，下拉选机型：
 
 可选参数：`only_device`（设备 ID，只出一台省一半时间）、`enable_openclash`（默认勾选，内置 OpenClash + kmod-tun）。
 刷机说明（K3 原厂 CFE 路线 / AC2100 Breed 路线）见下方「Kwrt 项目说明」。
+
+### ③ Build ImmortalWrt-K2P
+
+Actions → `Build ImmortalWrt-K2P` → Run workflow（可选 SSH 调试）。
+- 设备：斐讯 K2P / KE 2P（`phicomm_k2p`，ramips/mt7621，16MB Flash / 128MB RAM）
+- 源码：immortalwrt/immortalwrt `openwrt-24.10`（与其他 25.12 固件不同代）
+- 配置：`config/k2p/k2p.config`，自定义脚本 `config/k2p/diy-part2-k2p.sh`
+- 功能：LuCI HTTPS 中文、DDNS（阿里云/DNSPod）、SQM QoS、WireGuard、Watchcat、htop、iperf3；**不含** Docker/OpenClash/PassWall（16MB 闪存放不下）
+- 默认 LAN `192.168.2.1`，主机名 `K2P`
+- 产物：`ImmortalWrt_K2P_*` artifact，取文件名含 `phicomm_k2p` 的 `sysupgrade` 镜像
+- 刷机前备份配置；从 swconfig 旧 OpenWrt 升级时不要保留配置（K2P 现用 DSA）
+- `update-checker-k2p.yml` 每 18h 检查上游，有新提交自动触发构建
 
 ---
 
