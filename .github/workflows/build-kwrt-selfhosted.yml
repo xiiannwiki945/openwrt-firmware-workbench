@@ -205,14 +205,17 @@ jobs:
             echo "CONFIG_PACKAGE_luci-app-openclash=y" >> .config
             echo "CONFIG_PACKAGE_kmod-tun=y" >> .config
           fi
+          # 先 defconfig 展开全部 TARGET_DEVICE 符号，再精确选单设备
+          # （原逻辑在 defconfig 前 grep，golden config 未列 AC2100/K3 会误判失败）
+          make defconfig
           if [ -n "${{ inputs.only_device }}" ]; then
-            DEV="${{ inputs.only_device }}"
-            grep -q "DEVICE_.*${DEV}" .config || { echo "未知设备 ID: $DEV"; exit 1; }
+            DEV="$(printf '%s' '${{ inputs.only_device }}' | tr -d '[:space:]')"
+            DEVTARGET="$(grep -m1 -oE "CONFIG_TARGET_DEVICE_[a-z0-9_]+_DEVICE_${DEV}(=| is not set)" .config | sed -E 's/(=.*| is not set)$//')"
+            [ -n "$DEVTARGET" ] || { echo "::error::未知设备 ID: $DEV"; exit 1; }
             sed -i 's/^CONFIG_TARGET_ALL_PROFILES=y$/# CONFIG_TARGET_ALL_PROFILES is not set/' .config
             sed -i 's/^\(CONFIG_TARGET_DEVICE_[a-z0-9_]*_DEVICE_[a-z0-9_.-]*\)=y$/\1=n/' .config
-            DEVTGT=$(grep -oE "CONFIG_TARGET_DEVICE_[a-z0-9_]*_DEVICE_${DEV}" .config | head -1 | sed "s/CONFIG_TARGET_DEVICE_//; s/_DEVICE_.*//")
-            echo "CONFIG_TARGET_DEVICE_${DEVTGT}_DEVICE_${DEV}=y" >> .config
-            echo "只编译设备: ${DEV} (target: ${DEVTGT})"
+            echo "${DEVTARGET}=y" >> .config
+            echo "只编译设备: ${DEV} (${DEVTARGET})"
           fi
           if [ "$TGT" = "ramips_mt7621" ] && [ -z "${{ inputs.only_device }}" ]; then
             sed -i 's/^CONFIG_TARGET_ALL_PROFILES=y$/# CONFIG_TARGET_ALL_PROFILES is not set/' .config

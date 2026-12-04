@@ -205,16 +205,25 @@ jobs:
             echo "CONFIG_PACKAGE_luci-app-openclash=y" >> .config
             echo "CONFIG_PACKAGE_kmod-tun=y" >> .config
           fi
+          # 先做一次 defconfig 展开全部 TARGET_DEVICE 符号：
+          # ALL_PROFILES=y 时每个机型都会生成 CONFIG_TARGET_DEVICE_*_DEVICE_*=y，
+          # 之后才能可靠地选中单台设备。原逻辑在 defconfig 之前 grep .config，
+          # 而 golden config 只列了要关闭的机型（如 ramips_mt7621 未列 AC2100），
+          # 导致 only_device 指定 AC2100/K3 时被误判为"未知设备 ID"而 exit 1。
+          make defconfig
           # 只出指定设备：关掉 ALL_PROFILES，指定 DEVICE=y
           if [ -n "${{ inputs.only_device }}" ]; then
-            DEV="${{ inputs.only_device }}"
-            grep -q "DEVICE_.*${DEV}" .config || { echo "未知设备 ID: $DEV（到 owrt-src 里 grep CONFIG_TARGET_DEVICE 确认）"; exit 1; }
+            # 去掉输入首尾空格（K3 曾因尾部空格 "phicomm_k3 " 导致匹配失败）
+            DEV="$(printf '%s' '${{ inputs.only_device }}' | tr -d '[:space:]')"
+            # 从 defconfig 展开后的 .config 里取完整设备符号（含 subtarget），
+            # 避免自己拼 target 前缀时猜错 generic/subtarget 层级。
+            DEVTARGET="$(grep -m1 -oE "CONFIG_TARGET_DEVICE_[a-z0-9_]+_DEVICE_${DEV}(=| is not set)" .config | sed -E 's/(=.*| is not set)$//')"
+            [ -n "$DEVTARGET" ] || { echo "::error::未知设备 ID: $DEV（该 target 下未找到对应 CONFIG_TARGET_DEVICE_*）"; exit 1; }
             sed -i 's/^CONFIG_TARGET_ALL_PROFILES=y$/# CONFIG_TARGET_ALL_PROFILES is not set/' .config
             # 全部 DEVICE 置 n，再打开指定设备
             sed -i 's/^\(CONFIG_TARGET_DEVICE_[a-z0-9_]*_DEVICE_[a-z0-9_.-]*\)=y$/\1=n/' .config
-            DEVTGT=$(grep -oE "CONFIG_TARGET_DEVICE_[a-z0-9_]*_DEVICE_${DEV}" .config | head -1 | sed "s/CONFIG_TARGET_DEVICE_//; s/_DEVICE_.*//")
-            echo "CONFIG_TARGET_DEVICE_${DEVTGT}_DEVICE_${DEV}=y" >> .config
-            echo "只编译设备: ${DEV} (target: ${DEVTGT})"
+            echo "${DEVTARGET}=y" >> .config
+            echo "只编译设备: ${DEV} (${DEVTARGET})"
           fi
           # 坑8：ramips_mt7621 默认 ALL_PROFILES=y 会生成平台下 245 台设备的镜像，
           # 其中 16MB 闪存机型装不下 OpenClash 全家桶 → 未指定 only_device 时
