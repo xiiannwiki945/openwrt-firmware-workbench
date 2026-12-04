@@ -2,11 +2,11 @@
 #
 # 与云端 build-kwrt.yml 的区别：
 #   - runs-on: [self-hosted, openwrt]  →  跑在自己的机器上，无 6h 硬上限
-#   - 编译目录 /media/xxa/DATA/kwrt-build（数据盘，163G 可用）
+#   - 编译目录 /media/xxa/KWRT-BUILD/kwrt-build（1TB NVMe 新盘，891G 可用）
 #   - dl/ 下载包持久化缓存（每次 clone 后软链过去，省去重复下载）
 #   - 依赖检查式安装（已装则跳过，不必每次 apt）
 #   - 并发 -j2（4 核 / 5.8G 可用内存 + 10G swap，保守防 OOM）
-#   - 产物归档到数据盘本地 firmware/，不上传 artifact（大文件本地取）
+#   - 产物归档到新盘本地 firmware/，不上传 artifact（大文件本地取）
 #
 # 编译流程与云端版完全一致（已 3 次成功实证）：
 #   golden config 预种 + kernel_oldconfig x2 + 静默 make -j 优先 +
@@ -45,7 +45,7 @@ env:
   TZ: Asia/Shanghai
   KWRT_REF: '25.12'
   OWRT_BRANCH: openwrt-25.12
-  BUILD_ROOT: /media/xxa/DATA/kwrt-build
+  BUILD_ROOT: /media/xxa/KWRT-BUILD/kwrt-build
 
 jobs:
   build:
