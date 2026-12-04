@@ -46,7 +46,7 @@ jobs:
             x86_ids=$(gh api "repos/${{ github.repository }}/actions/workflows/x86-64.yml/runs?per_page=30" \
                     --jq '.workflow_runs[] | select(.status=="completed") | .id' \
                   | head -1 | paste -sd, -)
-            # K2P（ImmortalWrt 24.10，独立于 Kwrt 25.12）
+            # K2P（ImmortalWrt 25.12，独立于 Kwrt，artifact 前缀 ImmortalWrt_K2P_*）
             k2p_ids=$(gh api "repos/${{ github.repository }}/actions/workflows/build-k2p.yml/runs?per_page=30" \
                     --jq '.workflow_runs[] | select(.status=="completed" and .conclusion=="success") | .id' \
                   | head -1 | paste -sd, -)

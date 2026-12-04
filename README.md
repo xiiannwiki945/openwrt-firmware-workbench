@@ -4,7 +4,7 @@
 
 1. **ImmortalWrt x86-64 云编译**（源自 Actions-OpenWrt 模板，Modernized 2026-11，ImmortalWrt 24.10）
 2. **Kwrt 多机型云编译**（kiddin9/Kwrt 25.12 复刻 + 本地踩坑修复，支持 mt7621 / bcm53xx / x86-64）
-3. **ImmortalWrt K2P 云编译**（P3TERX 模板，ImmortalWrt 24.10，斐讯 K2P 16MB/128MB 精简固件）
+3. **ImmortalWrt K2P 云编译**（P3TERX 模板，ImmortalWrt 25.12 / Linux 6.12，斐讯 K2P 16MB/128MB 精简固件）
 
 三条工作流互相独立、互不干扰，可在 Actions 页面分别手动触发（workflow_dispatch）。固件统一由 `publish-release.yml` 收进 Release。
 
@@ -15,8 +15,8 @@
   x86-64.yml            → Build ImmortalWrt-x86-64（ImmortalWrt 24.10 x86/64 软路由固件）
   update-checker.yml    → ImmortalWrt 上游更新检查
   build-kwrt.yml        → Build Kwrt（Kwrt 25.12 多机型：mt7621-AC2100 / bcm53xx-K3 / x86-64）
-  build-k2p.yml         → Build ImmortalWrt-K2P（ImmortalWrt 24.10，斐讯 K2P）
-  update-checker-k2p.yml→ ImmortalWrt 24.10 上游更新检查（每 18h，触发 K2P 构建）
+  build-k2p.yml         → Build ImmortalWrt-K2P（ImmortalWrt 25.12，斐讯 K2P）
+  update-checker-k2p.yml→ ImmortalWrt 25.12 上游更新检查（每 18h，触发 K2P 构建）
   publish-release.yml   → 所有编译产物统一发布 Release
 config/                 → ImmortalWrt 工作流的 .config 及配套数据
   x86/64.config
@@ -61,7 +61,7 @@ Actions → `Build Kwrt` → Run workflow，下拉选机型：
 
 Actions → `Build ImmortalWrt-K2P` → Run workflow（可选 SSH 调试）。
 - 设备：斐讯 K2P / KE 2P（`phicomm_k2p`，ramips/mt7621，16MB Flash / 128MB RAM）
-- 源码：immortalwrt/immortalwrt `openwrt-24.10`（与其他 25.12 固件不同代）
+- 源码：immortalwrt/immortalwrt `openwrt-25.12`（Linux 6.12，与其他固件同代）
 - 配置：`config/k2p/k2p.config`，自定义脚本 `config/k2p/diy-part2-k2p.sh`
 - 功能：LuCI HTTPS 中文、DDNS（阿里云/DNSPod）、SQM QoS、WireGuard、Watchcat、htop、iperf3；**不含** Docker/OpenClash/PassWall（16MB 闪存放不下）
 - 默认 LAN `192.168.2.1`，主机名 `K2P`

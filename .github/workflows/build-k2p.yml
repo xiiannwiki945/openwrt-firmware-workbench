@@ -1,5 +1,5 @@
 # 斐讯 K2P (phicomm_k2p, ramips/mt7621, 16MB Flash/128MB RAM) ImmortalWrt 固件。
-# 上游 ImmortalWrt openwrt-24.10（与仓库其他 25.12 固件不同代，文件名可区分）。
+# 上游 ImmortalWrt openwrt-25.12（Linux 6.12，与仓库其他固件同代）。
 # 基于 P3TERX/Actions-OpenWrt 模板，配置见 config/k2p/。
 # 产物 Artifact: ImmortalWrt_K2P_* → 由 publish-release.yml 收进 Release。
 name: Build ImmortalWrt-K2P
@@ -16,7 +16,7 @@ on:
 
 env:
   REPO_URL: https://github.com/immortalwrt/immortalwrt
-  REPO_BRANCH: openwrt-24.10
+  REPO_BRANCH: openwrt-25.12
   CONFIG_FILE: config/k2p/k2p.config
   DIY_P2_SH: config/k2p/diy-part2-k2p.sh
   UPLOAD_FIRMWARE: true

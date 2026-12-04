@@ -1,4 +1,4 @@
-# K2P 专属：每 18 小时检查 ImmortalWrt openwrt-24.10 上游，
+# K2P 专属：每 18 小时检查 ImmortalWrt openwrt-25.12 上游，
 # 有新提交则 repository_dispatch 触发 build-k2p.yml（用内置 GITHUB_TOKEN，无需 PAT）。
 # 与现有 update-checker.yml（查 lede master）互不影响。
 name: ImmortalWrt K2P Update Checker
@@ -14,7 +14,7 @@ permissions:
 
 env:
   REPO_URL: https://github.com/immortalwrt/immortalwrt
-  REPO_BRANCH: openwrt-24.10
+  REPO_BRANCH: openwrt-25.12
 
 jobs:
   check:
@@ -31,7 +31,7 @@ jobs:
       uses: actions/cache@v4
       with:
         path: .commitHash
-        key: immortalwrt-24.10-${{ steps.getHash.outputs.commitHash }}
+        key: immortalwrt-25.12-${{ steps.getHash.outputs.commitHash }}
 
     - name: Save new commit hash
       if: steps.cacheHash.outputs.cache-hit != 'true'
