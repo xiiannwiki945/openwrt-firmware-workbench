@@ -201,6 +201,10 @@ jobs:
           TGT="${{ steps.tgt.outputs.dir }}"
           cp -f devices/common/.config .config
           [ -f devices/$TGT/.config ] && { echo >> .config; cat devices/$TGT/.config >> .config; }
+          # uhttpd 是 LuCI Web 管理页的 HTTP 服务；上游 golden config 漏了它，
+          # 导致编译出的固件 LuCI 组件齐全但 80 端口无服务、进不了登录页。
+          # AC2100 实测：在线装 uhttpd 后即可恢复，故编译期强制打包。
+          echo "CONFIG_PACKAGE_uhttpd=y" >> .config
           if [ "${{ inputs.enable_openclash }}" = "true" ]; then
             echo "CONFIG_PACKAGE_luci-app-openclash=y" >> .config
             echo "CONFIG_PACKAGE_kmod-tun=y" >> .config
