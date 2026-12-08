@@ -55,6 +55,7 @@ Actions → `Build Kwrt` → Run workflow，下拉选机型：
 - `x86-64` 软路由（img.gz / vdi / vmdk）
 
 可选参数：`only_device`（设备 ID，只出一台省一半时间）、`enable_openclash`（默认勾选，内置 OpenClash + kmod-tun）。
+所有机型都内置完整 LuCI（`luci` 元包 + `luci-mod-dashboard` + `uhttpd`/`uhttpd-mod-ubus`），Web 管理页一次到位，不靠刷机后 opkg 补装；K3 / x86-64 额外编入 NAS（samba4 / minidlna / transmission / hd-idle 及 USB/文件系统模块），AC2100 因 16MB 闪存不加 NAS。
 刷机说明（K3 原厂 CFE 路线 / AC2100 Breed 路线）见下方「Kwrt 项目说明」。
 
 ### ③ Build ImmortalWrt-K2P

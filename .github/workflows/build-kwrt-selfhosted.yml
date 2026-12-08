@@ -201,10 +201,37 @@ jobs:
           cd "$SRC"
           cp -f devices/common/.config .config
           [ -f devices/$TGT/.config ] && { echo >> .config; cat devices/$TGT/.config >> .config; }
-          # uhttpd 是 LuCI Web 管理页的 HTTP 服务；上游 golden config 漏了它，
-          # 导致编译出的固件 LuCI 组件齐全但 80 端口无服务、进不了登录页。
-          # AC2100 实测：在线装 uhttpd 后即可恢复，故编译期强制打包。
-          echo "CONFIG_PACKAGE_uhttpd=y" >> .config
+          # ===== 完整 LuCI 基线（所有机型）=====
+          # 上游 golden config 只启了最小 LuCI 集合（luci-base 等），
+          # CONFIG_PACKAGE_luci 元包从未启用 → dashboard / system / flash
+          # 等核心页面全 404（12/7 AC2100 实测）。luci=y 经 luci-light →
+          # luci-mod-admin-full 拉入全套核心模块；luci-mod-dashboard 不被
+          # 元包依赖，必须显式单独开启；uhttpd-mod-ubus 提供 LuCI 的 ubus 接口。
+          # 注：上游不存在的包符号会被 make defconfig 静默忽略，不会中断编译。
+          for p in luci luci-mod-dashboard uhttpd uhttpd-mod-ubus; do
+            echo "CONFIG_PACKAGE_${p}=y" >> .config
+          done
+          # ===== 常用功能（12/7 AC2100 重编补齐，标准功能一次到位）=====
+          for p in ddns-scripts luci-app-ddns luci-app-wol luci-app-upnp \
+                   ttyd luci-app-ttyd luci-app-filetransfer luci-app-sqm; do
+            echo "CONFIG_PACKAGE_${p}=y" >> .config
+          done
+          # ===== NAS 扩展（仅 K3 / x86-64）=====
+          # AC2100 是 16MB 闪存，samba4/transmission 全家桶会撑爆镜像，
+          # 故按 target 分流，ramips_mt7621 不加。
+          if [ "$TGT" != "ramips_mt7621" ]; then
+            for p in block-mount samba4-server minidlna transmission-daemon \
+                     transmission-web hd-idle \
+                     luci-app-samba4 luci-app-minidlna luci-app-transmission \
+                     luci-app-hd-idle \
+                     kmod-usb-storage kmod-usb3 kmod-scsi-core \
+                     kmod-fs-ext4 kmod-fs-ntfs3 kmod-fs-exfat kmod-fs-vfat; do
+              echo "CONFIG_PACKAGE_${p}=y" >> .config
+            done
+            # K3 实测：USB/文件系统模块若为 =m 只出 ipk、不进固件，
+            # 必须 =y 编入 rootfs；把 golden config 里已有的 =m 一并改 =y。
+            sed -i -E 's/^(CONFIG_PACKAGE_kmod-(usb|scsi|fs-)[^=]*)=m$/\1=y/' .config
+          fi
           if [ "${{ inputs.enable_openclash }}" = "true" ]; then
             echo "CONFIG_PACKAGE_luci-app-openclash=y" >> .config
             echo "CONFIG_PACKAGE_kmod-tun=y" >> .config
@@ -233,6 +260,15 @@ jobs:
             sed -i "s/\(kmod-qca.*\)=m/\1=n/" .config
             make defconfig
           fi
+          # 先校验再编译：defconfig 后确认完整 LuCI 关键符号确实生效。
+          # 只用 warning 不 exit——若上游改名/裁剪导致符号失效，让编译照常跑完，
+          # 由日志暴露问题，避免把原本能成功的编译直接掐死。
+          for s in CONFIG_PACKAGE_luci CONFIG_PACKAGE_luci-mod-dashboard \
+                   CONFIG_PACKAGE_uhttpd CONFIG_PACKAGE_uhttpd-mod-ubus; do
+            grep -q "^${s}=y$" .config || echo "::warning::${s} 未生效，请检查上游包名是否变更"
+          done
+          echo "=== full-LuCI 关键符号 ==="
+          grep -E '^CONFIG_PACKAGE_(luci|luci-mod-dashboard|uhttpd|uhttpd-mod-ubus)=' .config || true
           echo "=== final .config line count ==="
           wc -l .config
           # 国内网络下载卡死根因（run 47053734534 卡 342min）：默认 curl 单线程
