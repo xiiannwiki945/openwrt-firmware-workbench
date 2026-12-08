@@ -34,8 +34,18 @@ diy-part1.sh / diy-part2.sh → ImmortalWrt 构建前的自定义脚本
 scripts/                → ImmortalWrt 固件预置脚本（clash 核心、终端工具、初始化设置等）
 project-openwrt.sh      → 辅助脚本
 support-targets / data/support-targets.txt → 支持的目标机型列表
+docs/                   → 实机重编踩坑与修复实录（Markdown + Word 原件）
 LICENSE                 → MIT（源自 P3TERX/Actions-OpenWrt）
 ```
+
+## 实机重编踩坑与修复实录（2026-12-07 ~ 12-08）
+
+AC2100 / K3 / x86-64 三台设备重编固件的完整复盘，已归档在 [`docs/`](docs/)：
+
+- [AC2100-K3-x86-64-固件重编踩坑与修复实录（Markdown）](docs/AC2100-K3-x86-64-%E5%9B%BA%E4%BB%B6%E9%87%8D%E7%BC%96%E8%B8%A9%E5%9D%91%E4%B8%8E%E4%BF%AE%E5%A4%8D%E5%AE%9E%E5%BD%95.md)
+- [Word 原件](docs/AC2100-K3-x86-64-%E5%9B%BA%E4%BB%B6%E9%87%8D%E7%BC%96%E8%B8%A9%E5%9D%91%E4%B8%8E%E4%BF%AE%E5%A4%8D%E5%AE%9E%E5%BD%95.docx)
+
+核心结论：`CONFIG_PACKAGE_luci` 元包必须显式启用（否则 dashboard / system / flash 全部 404），`luci-mod-dashboard` 不被元包依赖需单独开启；K3 的 USB / 文件系统 kmod 必须 `=y` 才进 rootfs；natflow 源码包丢失与 `-j5` 并行竞态改 `make -j1`；x86-64 需做 `.config` / manifest / rootfs / 镜像 SHA256 四层核验，并注意校验输出别加 `head` 截断、路径按实际产物写、分清内核 built-in 与独立模块。这些结论已同步进 `build-kwrt.yml` 与 `build-kwrt-selfhosted.yml`（commit `938624c`）。
 
 ## 使用方法
 
