@@ -296,6 +296,21 @@ jobs:
             echo "# CONFIG_CRYPTO_XTS_AES_SYNC is not set" >> target/linux/x86/config-6.12 2>/dev/null || true
           rm -f target/linux/generic/hack-*/205-kconfig-abort-configuration-on-unset-symbol.patch
 
+      - name: Inject K3 screenctrl fix (bcm53xx only)
+        run: |
+          TGT="${{ steps.tgt.outputs.dir }}"
+          [ "$TGT" = "bcm53xx" ] || { echo "skip: not a K3 (bcm53xx) build"; exit 0; }
+          cd "$SRC"
+          # devices overlay 带来的是 phicomm-k3screenctrl 2020 老二进制，hard-float ABI
+          # 在 K3 这颗无 VFP 的 Cortex-A9 上会 SIGILL/SIGSEGV，屏幕不亮。
+          # 用本仓库 files/ overlay 覆盖：软浮点静态二进制 + DSA 适配脚本 + config +
+          # init + rc.d 自启软链。这是 .119 实机验证通过的同一套文件。
+          test -f "$GITHUB_WORKSPACE/myrepo/files/usr/bin/k3screenctrl"
+          cp -af "$GITHUB_WORKSPACE/myrepo/files/." files/
+          echo "=== injected k3screenctrl overlay ==="
+          find files -type f -o -type l | sort
+          md5sum files/usr/bin/k3screenctrl
+
       - name: Settle kernel config (kernel_oldconfig x2)
         run: |
           cd "$SRC"

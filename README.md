@@ -58,6 +58,8 @@ Actions → `Build Kwrt` → Run workflow，下拉选机型：
 所有机型都内置完整 LuCI（`luci` 元包 + `luci-mod-dashboard` + `uhttpd`/`uhttpd-mod-ubus`），Web 管理页一次到位，不靠刷机后 opkg 补装；K3 / x86-64 额外编入 NAS（samba4 / minidlna / transmission / hd-idle 及 USB/文件系统模块），AC2100 因 16MB 闪存不加 NAS。
 刷机说明（K3 原厂 CFE 路线 / AC2100 Breed 路线）见下方「Kwrt 项目说明」。
 
+**K3 屏幕（k3screenctrl）**：`files/` 目录预置了修复版 `k3screenctrl`（软浮点静态二进制 + DSA 适配脚本），编译 bcm53xx-K3 时自动覆盖进 rootfs，开机自启。 devices overlay 自带的 2020 老二进制在 K3 的无 VFP Cortex-A9 上会段错误导致屏幕不亮，此 overlay 即针对该问题；只在 K3 构建注入，AC2100 / x86-64 不受影响。
+
 ### ③ Build ImmortalWrt-K2P
 
 Actions → `Build ImmortalWrt-K2P` → Run workflow（可选 SSH 调试）。
