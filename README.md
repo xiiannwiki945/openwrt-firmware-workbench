@@ -31,7 +31,8 @@ configs/                → Kwrt 工作流的金标准内核配置（.119 实机
   bcm53xx/config-6.12
 data/                   → ImmortalWrt 固件预置数据（opkg 源、zsh 配置、支持目标列表）
 diy-part1.sh / diy-part2.sh → ImmortalWrt 构建前的自定义脚本
-scripts/                → ImmortalWrt 固件预置脚本（clash 核心、终端工具、初始化设置等）
+scripts/                → 固件预置/热插拔脚本（clash 核心、终端工具、Transmission 自动配置等）
+  transmission-hotplug → USB 硬盘挂载后自动配置并启停 Transmission（Kwrt K3/x86-64）
 project-openwrt.sh      → 辅助脚本
 support-targets / data/support-targets.txt → 支持的目标机型列表
 docs/                   → 实机重编踩坑与修复实录（Markdown + Word 原件）
@@ -66,6 +67,20 @@ Actions → `Build Kwrt` → Run workflow，下拉选机型：
 
 可选参数：`only_device`（设备 ID，只出一台省一半时间）、`enable_openclash`（默认勾选，内置 OpenClash + kmod-tun）。
 所有机型都内置完整 LuCI（`luci` 元包 + `luci-mod-dashboard` + `uhttpd`/`uhttpd-mod-ubus`），Web 管理页一次到位，不靠刷机后 opkg 补装；K3 / x86-64 额外编入 NAS（samba4 / minidlna / transmission / hd-idle 及 USB/文件系统模块），AC2100 因 16MB 闪存不加 NAS。
+
+#### USB 硬盘 / Transmission（K3 / x86-64 默认集成）
+
+固件内置 `/etc/hotplug.d/block/99-transmission`。USB 硬盘分区挂载到 `/mnt/*` 后会自动：
+
+1. 创建 `<挂载点>/transmission/downloads` 与 `<挂载点>/transmission/incomplete`；
+2. 生成随机 RPC 密码并写入 `/etc/transmission/.rpc-password`（权限 600，不在 SMB 共享内）；
+3. 启用认证（用户名 `admin`）与内网白名单，启动 Transmission。
+
+- Web UI：`http://<路由器IP>:9091/transmission/web/`
+- 查看密码：`cat /etc/transmission/.rpc-password`
+- 已有手动 Transmission 配置不会被覆盖；硬盘重新插入后会按原配置恢复服务。
+- 未插 USB 硬盘时不会启动 Transmission，避免把下载写进路由器 flash。
+
 刷机说明（K3 原厂 CFE 路线 / AC2100 Breed 路线）见下方「Kwrt 项目说明」。
 
 ### ③ Build ImmortalWrt-K2P

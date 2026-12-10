@@ -83,6 +83,11 @@ jobs:
           repository: kiddin9/Kwrt
           ref: ${{ env.KWRT_REF }}
 
+      - name: Checkout this repo (NAS defaults)
+        uses: actions/checkout@v4
+        with:
+          path: myrepo
+
       - name: Free disk space
         uses: coder-xiaomo/free-disk-space@main
         with:
@@ -231,6 +236,10 @@ jobs:
             # K3 实测：USB/文件系统模块若为 =m 只出 ipk、不进固件，
             # 必须 =y 编入 rootfs；把 golden config 里已有的 =m 一并改 =y。
             sed -i -E 's/^(CONFIG_PACKAGE_kmod-(usb|scsi|fs-)[^=]*)=m$/\1=y/' .config
+            # USB 硬盘插入后自动配置并启动 Transmission（随机密码、目录、认证）
+            mkdir -p files/etc/hotplug.d/block
+            cp -f "$GITHUB_WORKSPACE/myrepo/scripts/transmission-hotplug" files/etc/hotplug.d/block/99-transmission
+            chmod 755 files/etc/hotplug.d/block/99-transmission
           fi
           if [ "${{ inputs.enable_openclash }}" = "true" ]; then
             echo "CONFIG_PACKAGE_luci-app-openclash=y" >> .config

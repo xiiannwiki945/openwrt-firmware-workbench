@@ -1,0 +1,119 @@
+#!/bin/sh
+# Transmission auto-setup for USB disks.
+#
+# Installed by the workbench as /etc/hotplug.d/block/99-transmission.
+# Runs after block-mount mounts a partition below /mnt. It creates the
+# download directories, generates a random RPC password on first boot and
+# starts Transmission. Existing manual UCI settings are never overwritten.
+
+logger -t transmission-hotplug "event action=${ACTION:-} dev=${DEVNAME:-} type=${DEVTYPE:-}"
+
+if [ "${ACTION:-}" = "remove" ]; then
+	# Stop Transmission before the backing disk disappears, otherwise the
+	# daemon keeps running against a stale mount and RPC starts returning 403.
+	DEV="${DEVNAME##*/}"
+	CUR="$(uci -q get transmission.@transmission[0].download_dir 2>/dev/null || true)"
+	if [ -n "$CUR" ] && [ -n "$DEV" ]; then
+		case "$CUR" in
+			*/"$DEV"/*)
+				/etc/init.d/transmission stop
+				logger -t transmission-hotplug "disk $DEV removed; Transmission stopped"
+				;;
+		esac
+	fi
+	exit 0
+fi
+
+[ "${ACTION:-}" = "add" ] || exit 0
+[ "${DEVTYPE:-}" = "partition" ] || exit 0
+
+# block-mount may finish mounting just after the hotplug event is delivered.
+sleep 2
+
+MOUNTPOINT=""
+for m in $(awk '$2 ~ /^\/mnt\// {print $2}' /proc/mounts 2>/dev/null); do
+	[ -d "$m" ] || continue
+	MOUNTPOINT="$m"
+	break
+done
+
+if [ -z "$MOUNTPOINT" ]; then
+	logger -t transmission-hotplug "no /mnt partition found; skip"
+	exit 0
+fi
+
+MARK="/etc/transmission/.mountpoint"
+PREV=""
+[ -f "$MARK" ] && PREV="$(cat "$MARK" 2>/dev/null)"
+CURRENT_DIR="$(uci -q get transmission.@transmission[0].download_dir 2>/dev/null || true)"
+
+# If Transmission was already configured for another mount point, leave it
+# alone (multi-disk machines may hotplug a second USB disk).
+if [ -n "$CURRENT_DIR" ] && [ -n "$PREV" ] && [ "$PREV" != "$MOUNTPOINT" ]; then
+	logger -t transmission-hotplug "already configured for $PREV; ignore $MOUNTPOINT"
+	exit 0
+fi
+
+if ! id transmission >/dev/null 2>&1; then
+	logger -t transmission-hotplug "transmission user missing; package not installed?"
+	exit 0
+fi
+
+PASS=""
+if [ -z "$CURRENT_DIR" ]; then
+	# First configuration: build the UCI section if the package default is
+	# missing, then set every option explicitly.
+	if ! uci -q get transmission.@transmission[0] >/dev/null 2>&1; then
+		uci -q set transmission.transmission=transmission
+	fi
+
+	BASE="$MOUNTPOINT/transmission"
+	DOWNLOAD_DIR="$BASE/downloads"
+	INCOMPLETE_DIR="$BASE/incomplete"
+
+	if [ -f /etc/transmission/.rpc-password ]; then
+		PASS="$(cat /etc/transmission/.rpc-password 2>/dev/null)"
+	fi
+	if [ -z "$PASS" ]; then
+		PASS="$(cat /proc/sys/kernel/random/uuid | tr -d '-' | cut -c1-16)"
+	fi
+	[ -n "$PASS" ] || { logger -t transmission-hotplug "password generation failed"; exit 1; }
+
+	uci -q set transmission.@transmission[0].enabled='1'
+	uci -q set transmission.@transmission[0].config_dir='/etc/transmission'
+	uci -q set transmission.@transmission[0].download_dir="$DOWNLOAD_DIR"
+	uci -q set transmission.@transmission[0].incomplete_dir="$INCOMPLETE_DIR"
+	uci -q set transmission.@transmission[0].incomplete_dir_enabled='1'
+	uci -q set transmission.@transmission[0].rpc_authentication_required='1'
+	uci -q set transmission.@transmission[0].rpc_username='admin'
+	uci -q set transmission.@transmission[0].rpc_password="$PASS"
+	uci -q set transmission.@transmission[0].rpc_whitelist_enabled='1'
+	uci -q set transmission.@transmission[0].rpc_whitelist='127.0.0.1,10.*,172.16.*,172.17.*,172.18.*,172.19.*,172.20.*,172.21.*,172.22.*,172.23.*,172.24.*,172.25.*,172.26.*,172.27.*,172.28.*,172.29.*,172.30.*,172.31.*,192.168.*'
+	uci -q set transmission.@transmission[0].rpc_host_whitelist_enabled='0'
+	uci -q commit transmission
+	logger -t transmission-hotplug "configured Transmission on $MOUNTPOINT"
+else
+	# Existing configuration: only make sure the directories and service are
+	# available again after a USB re-plug. Never change user-defined paths.
+	DOWNLOAD_DIR="$CURRENT_DIR"
+	INCOMPLETE_DIR="$(uci -q get transmission.@transmission[0].incomplete_dir 2>/dev/null || true)"
+	[ -n "$INCOMPLETE_DIR" ] || INCOMPLETE_DIR="$MOUNTPOINT/transmission/incomplete"
+	logger -t transmission-hotplug "reusing existing config for $DOWNLOAD_DIR"
+fi
+
+mkdir -p /etc/transmission "$DOWNLOAD_DIR" "$INCOMPLETE_DIR"
+chown transmission:transmission /etc/transmission "$DOWNLOAD_DIR" "$INCOMPLETE_DIR" 2>/dev/null || true
+chmod 700 /etc/transmission
+chmod 777 "$DOWNLOAD_DIR" "$INCOMPLETE_DIR"
+
+if [ -n "$PASS" ]; then
+	(umask 077; printf '%s\n' "$PASS" > /etc/transmission/.rpc-password)
+	chmod 600 /etc/transmission/.rpc-password
+	chown transmission:transmission /etc/transmission/.rpc-password 2>/dev/null || true
+fi
+
+(umask 077; printf '%s\n' "$MOUNTPOINT" > "$MARK")
+chmod 600 "$MARK"
+
+/etc/init.d/transmission restart
+logger -t transmission-hotplug "Transmission restarted; download-dir=$DOWNLOAD_DIR"
