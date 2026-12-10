@@ -201,6 +201,13 @@ jobs:
           cd "$SRC"
           cp -f devices/common/.config .config
           [ -f devices/$TGT/.config ] && { echo >> .config; cat devices/$TGT/.config >> .config; }
+          # iStore 上游仅官方支持 x86_64/arm64；K3(ARM32)、AC2100(MIPS) 不启用。
+          # 使用仓库内固定快照，不额外拉取 istore Git feed。
+          if [ "$TGT" = "x86_64" ]; then
+            sh "$GITHUB_WORKSPACE/myrepo/scripts/install-istore.sh" "$PWD"
+            echo "CONFIG_PACKAGE_luci-app-store=y" >> .config
+            echo "CONFIG_PACKAGE_luci-compat=y" >> .config
+          fi
           # ===== 完整 LuCI 基线（所有机型）=====
           # 上游 golden config 只启了最小 LuCI 集合（luci-base 等），
           # CONFIG_PACKAGE_luci 元包从未启用 → dashboard / system / flash
@@ -273,6 +280,13 @@ jobs:
           done
           echo "=== full-LuCI 关键符号 ==="
           grep -E '^CONFIG_PACKAGE_(luci|luci-mod-dashboard|uhttpd|uhttpd-mod-ubus)=' .config || true
+          if [ "$TGT" = "x86_64" ]; then
+            for s in CONFIG_PACKAGE_luci-app-store CONFIG_PACKAGE_luci-compat; do
+              grep -q "^${s}=y$" .config || echo "::warning::${s} 未生效，请检查 iStore 包依赖或上游包名"
+            done
+            echo "=== iStore 关键符号 ==="
+            grep -E '^CONFIG_PACKAGE_(luci-app-store|luci-compat|luci-lib-taskd|luci-lib-xterm|taskd)=' .config || true
+          fi
           echo "=== final .config line count ==="
           wc -l .config
           # 国内网络下载卡死根因（run 47053734534 卡 342min）：默认 curl 单线程

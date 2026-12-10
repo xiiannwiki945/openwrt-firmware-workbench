@@ -33,6 +33,8 @@ data/                   → ImmortalWrt 固件预置数据（opkg 源、zsh 配�
 diy-part1.sh / diy-part2.sh → ImmortalWrt 构建前的自定义脚本
 scripts/                → 固件预置/热插拔脚本（clash 核心、终端工具、Transmission 自动配置等）
   transmission-hotplug → USB 硬盘挂载后自动配置并启停 Transmission（Kwrt K3/x86-64）
+  install-istore.sh     → 将 vendor 中的 iStore 固定快照安装到 OpenWrt LuCI feed
+vendor/istore/          → iStore 及其依赖包源码、上游许可证与来源哈希
 project-openwrt.sh      → 辅助脚本
 support-targets / data/support-targets.txt → 支持的目标机型列表
 docs/                   → 实机重编踩坑与修复实录（Markdown + Word 原件）
@@ -80,6 +82,17 @@ Actions → `Build Kwrt` → Run workflow，下拉选机型：
 - 查看密码：`cat /etc/transmission/.rpc-password`
 - 已有手动 Transmission 配置不会被覆盖；硬盘重新插入后会按原配置恢复服务。
 - 未插 USB 硬盘时不会启动 Transmission，避免把下载写进路由器 flash。
+
+#### iStore 软件中心（仅 x86-64）
+
+x86-64 固件内置 iStore（`luci-app-store 0.2.1-r1`）及其 `taskd` 依赖，刷机后在
+LuCI 服务中找到 iStore 即可使用。源码以固定快照保存在 `vendor/istore/`，来源、
+上游提交和附件 SHA-256 见 [`vendor/istore/SOURCE.md`](vendor/istore/SOURCE.md)。
+
+- 云端与自托管 Kwrt workflow 均会自动注入，仅 `x86-64` 分支启用。
+- iStore 上游仅声明官方支持 `x86_64` / `arm64`；K3（32 位 ARM）和 AC2100（MIPS）不启用。
+- 能安装软件中心不代表其中所有插件都适配当前系统；插件依赖仍由各插件自身决定。
+- 固定的是源码包，UI 资源仍按上游 Makefile 下载并由 `PKG_HASH` 校验。
 
 刷机说明（K3 原厂 CFE 路线 / AC2100 Breed 路线）见下方「Kwrt 项目说明」。
 
