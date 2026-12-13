@@ -13,4 +13,18 @@ fi
 # Set a recognizable hostname.
 sed -i 's/ImmortalWrt/K2P/g' package/base-files/files/bin/config_generate
 
+# Default to Simplified Chinese + Argon theme on first boot.
+# Argon v3 has no own uci-defaults for theme selection, so set it here.
+mkdir -p package/base-files/files/etc/uci-defaults
+cat > package/base-files/files/etc/uci-defaults/99-luci-defaults <<'EOF'
+#!/bin/sh
+uci -q batch <<-EOU >/dev/null
+	set luci.main.lang='zh_cn'
+	set luci.main.mediaurlbase='/luci-static/argon'
+	commit luci
+EOU
+exit 0
+EOF
+chmod +x package/base-files/files/etc/uci-defaults/99-luci-defaults
+
 # Keep root on /bin/ash. Do not enable zsh on this 16MB Flash / 128MB RAM device.

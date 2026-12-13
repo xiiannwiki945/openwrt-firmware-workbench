@@ -87,7 +87,9 @@ jobs:
 
     - name: Load custom config and DIY script
       run: |
-        [ ! -e files ] || mv files openwrt/files
+        # Do NOT absorb repo-root files/ here: it holds the K3-screenctrl overlay
+        # (ARM binary + ttyS1 scripts) and must not leak into this mipsel K2P build.
+        # K2P defaults are injected by diy-part2-k2p.sh via uci-defaults instead.
         test -f "$CONFIG_FILE"
         mv "$CONFIG_FILE" openwrt/.config
         chmod +x "$DIY_P2_SH"
